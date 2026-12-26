@@ -1,0 +1,14 @@
+/target
+/*.exe
+/*.sha256
+/*.zip
+/portable.flag
+/unsnail.portable
+/unsnail_data
+*.pdb
+*.pfx
+*.p12
+*.cer
+*.key
+.DS_Store
+Thumbs.db

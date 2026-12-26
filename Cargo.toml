@@ -1,0 +1,55 @@
+[package]
+name = "unsnail"
+version = "1.0.0"
+edition = "2021"
+
+[[bin]]
+name = "unsnail"
+path = "src/main.rs"
+
+[[bin]]
+name = "unsnail-portable"
+path = "src/portable.rs"
+
+[dependencies]
+aho-corasick = "1.1"
+chrono = "0.4"
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+wgpu = { version = "24", default-features = false, features = ["dx12", "wgsl"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rayon = "1.10"
+serde_json = "1.0"
+walkdir = "2.5"
+winreg = "0.55"
+
+[dependencies.windows-sys]
+version = "0.59"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_RestartManager",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
