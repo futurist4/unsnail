@@ -17,7 +17,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Ioctl::{FSCTL_ENUM_USN_DATA, MFT_ENUM_DATA_V0, USN_RECORD_V2};
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    RegType, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY,
 };
 use winreg::RegKey;
 
@@ -214,8 +215,12 @@ fn is_core_windows_com_host(raw: &str) -> bool {
 pub fn run_deep_scan(seeds: &AppSeeds, mode: ScanMode) -> ScanReport {
     let matcher = TokenMatcher::from_seeds(seeds);
 
-    let (mut registry, hop2_paths) = scan_registry(seeds, &matcher, mode);
-    let (mut files, _used_mft) = scan_filesystem(seeds, &matcher, &hop2_paths, mode);
+    let ((mut registry, hop2_paths), mut files) = rayon::join(
+        || scan_registry(seeds, &matcher, mode),
+        || scan_filesystem_core(seeds, &matcher, mode),
+    );
+
+    finalize_filesystem_hits(&mut files, &hop2_paths);
 
     files.sort_by(|a, b| {
         a.confidence
@@ -512,126 +517,148 @@ fn scan_com_and_classes(
         ("HKLM", false, KEY_READ | KEY_WOW64_32KEY, true),
     ];
 
-    for (hive_name, is_hkcu, flags, wow32) in clsid_views {
-        let root = RegKey::predef(if is_hkcu { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE });
-        let Ok(clsid_root) = root.open_subkey_with_flags("SOFTWARE\\Classes\\CLSID", flags) else {
-            continue;
-        };
-        let names: Vec<String> = clsid_root.enum_keys().flatten().collect();
-        let chunk_hits: Vec<(
-            RegistryLeftover,
-            String,
-            Vec<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = names
-            .par_chunks(256)
-            .flat_map_iter(|chunk| {
-                let r = RegKey::predef(if is_hkcu { HKEY_CURRENT_USER } else { HKEY_LOCAL_MACHINE });
-                let base_opt = r.open_subkey_with_flags("SOFTWARE\\Classes\\CLSID", flags).ok();
-                chunk.iter().filter_map(move |clsid| {
-                    let base = base_opt.as_ref()?;
-                    let sub = base.open_subkey_with_flags(clsid, flags).ok()?;
-                    let mut match_reason = None;
-                    let mut server_preview = String::new();
-                    let mut found_dir = None;
+    let clsid_results: Vec<(
+        RegistryLeftover,
+        String,
+        Vec<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = clsid_views
+        .par_iter()
+        .flat_map(|&(hive_name, is_hkcu, flags, wow32)| {
+            let root = RegKey::predef(if is_hkcu {
+                HKEY_CURRENT_USER
+            } else {
+                HKEY_LOCAL_MACHINE
+            });
+            let Ok(clsid_root) = root.open_subkey_with_flags("SOFTWARE\\Classes\\CLSID", flags)
+            else {
+                return Vec::new();
+            };
+            let names: Vec<String> = clsid_root.enum_keys().flatten().collect();
+            names
+                .par_chunks(256)
+                .flat_map_iter(|chunk| {
+                    let r = RegKey::predef(if is_hkcu {
+                        HKEY_CURRENT_USER
+                    } else {
+                        HKEY_LOCAL_MACHINE
+                    });
+                    let base_opt = r.open_subkey_with_flags("SOFTWARE\\Classes\\CLSID", flags).ok();
+                    chunk.iter().filter_map(move |clsid| {
+                        let base = base_opt.as_ref()?;
+                        let sub = base.open_subkey_with_flags(clsid, flags).ok()?;
+                        let mut match_reason = None;
+                        let mut server_preview = String::new();
+                        let mut found_dir = None;
 
-                    for srv_sub in [
-                        "InprocServer32",
-                        "LocalServer32",
-                        "InprocHandler32",
-                        "DefaultIcon",
-                        "Shell\\Open\\Command",
-                    ] {
-                        if let Ok(sk) = sub.open_subkey_with_flags(srv_sub, flags) {
-                            if let Ok(def_val) = sk.get_value::<String, _>("") {
-                                if let Some(reason) = matcher.match_server_binary(&def_val) {
-                                    match_reason = Some(reason);
-                                    server_preview = truncate_str(&def_val, 120);
-                                    found_dir = extract_dir_from_reg_value(&def_val);
-                                    break;
-                                }
-                            }
-                            if srv_sub == "InprocServer32" {
-                                for net_val in ["CodeBase", "Class", "Assembly"] {
-                                    if let Ok(v) = sk.get_value::<String, _>(net_val) {
-                                        let norm_v = v.replace("file:///", "").replace('/', "\\");
-                                        if let Some(reason) = matcher.match_server_binary(&norm_v) {
-                                            match_reason = Some(reason);
-                                            server_preview = truncate_str(&norm_v, 120);
-                                            found_dir = extract_dir_from_reg_value(&norm_v);
-                                            break;
-                                        }
+                        for srv_sub in [
+                            "InprocServer32",
+                            "LocalServer32",
+                            "InprocHandler32",
+                            "DefaultIcon",
+                            "Shell\\Open\\Command",
+                        ] {
+                            if let Ok(sk) = sub.open_subkey_with_flags(srv_sub, flags) {
+                                if let Ok(def_val) = sk.get_value::<String, _>("") {
+                                    if let Some(reason) = matcher.match_server_binary(&def_val) {
+                                        match_reason = Some(reason);
+                                        server_preview = truncate_str(&def_val, 120);
+                                        found_dir = extract_dir_from_reg_value(&def_val);
+                                        break;
                                     }
                                 }
-                                if match_reason.is_some() {
-                                    break;
+                                if srv_sub == "InprocServer32" {
+                                    for net_val in ["CodeBase", "Class", "Assembly"] {
+                                        if let Ok(v) = sk.get_value::<String, _>(net_val) {
+                                            let norm_v =
+                                                v.replace("file:///", "").replace('/', "\\");
+                                            if let Some(reason) =
+                                                matcher.match_server_binary(&norm_v)
+                                            {
+                                                match_reason = Some(reason);
+                                                server_preview = truncate_str(&norm_v, 120);
+                                                found_dir = extract_dir_from_reg_value(&norm_v);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if match_reason.is_some() {
+                                        break;
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    if match_reason.is_none() {
-                        if let Some((Confidence::High, r)) = matcher.match_text(clsid) {
-                            match_reason = Some(r);
+                        if match_reason.is_none() {
+                            if let Some((Confidence::High, r)) = matcher.match_text(clsid) {
+                                match_reason = Some(r);
+                            }
                         }
-                    }
 
-                    let reason = match_reason?;
-                    let mut progids = Vec::new();
-                    for pid_sub in ["ProgID", "VersionIndependentProgID"] {
-                        if let Ok(pk) = sub.open_subkey_with_flags(pid_sub, flags) {
-                            if let Ok(pid) = pk.get_value::<String, _>("") {
-                                let t = pid.trim();
-                                if !t.is_empty() {
-                                    progids.push(t.to_string());
+                        let reason = match_reason?;
+                        let mut progids = Vec::new();
+                        for pid_sub in ["ProgID", "VersionIndependentProgID"] {
+                            if let Ok(pk) = sub.open_subkey_with_flags(pid_sub, flags) {
+                                if let Ok(pid) = pk.get_value::<String, _>("") {
+                                    let t = pid.trim();
+                                    if !t.is_empty() {
+                                        progids.push(t.to_string());
+                                    }
                                 }
                             }
                         }
-                    }
-                    let typelib = sub
-                        .open_subkey_with_flags("TypeLib", flags)
-                        .ok()
-                        .and_then(|tk| tk.get_value::<String, _>("").ok())
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
-                    let appid = sub
-                        .get_value::<String, _>("AppID")
-                        .ok()
-                        .map(|s| s.trim().to_string())
-                        .filter(|s| !s.is_empty());
+                        let typelib = sub
+                            .open_subkey_with_flags("TypeLib", flags)
+                            .ok()
+                            .and_then(|tk| tk.get_value::<String, _>("").ok())
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
+                        let appid = sub
+                            .get_value::<String, _>("AppID")
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
 
-                    let item = RegistryLeftover {
-                        hive: hive_name.to_string(),
-                        key_path: format!("SOFTWARE\\Classes\\CLSID\\{clsid}"),
-                        value_name: None,
-                        value_preview: server_preview,
-                        confidence: Confidence::High,
-                        reason,
-                        selected: true,
-                        wow64_32: wow32,
-                    };
-                    Some((item, clsid.to_ascii_lowercase(), progids, typelib, appid, found_dir))
+                        let item = RegistryLeftover {
+                            hive: hive_name.to_string(),
+                            key_path: format!("SOFTWARE\\Classes\\CLSID\\{clsid}"),
+                            value_name: None,
+                            value_preview: server_preview,
+                            confidence: Confidence::High,
+                            reason,
+                            selected: true,
+                            wow64_32: wow32,
+                        };
+                        Some((
+                            item,
+                            clsid.to_ascii_lowercase(),
+                            progids,
+                            typelib,
+                            appid,
+                            found_dir,
+                        ))
+                    })
                 })
-            })
-            .collect();
+                .collect::<Vec<_>>()
+        })
+        .collect();
 
-        for (item, clsid_low, progids, typelib, appid, dir_opt) in chunk_hits {
-            hits.push(item);
-            matched_clsids.insert(clsid_low);
-            for p in progids {
-                matched_progids.insert(p.to_ascii_lowercase());
-            }
-            if let Some(tl) = typelib {
-                matched_typelibs.insert(tl.to_ascii_lowercase());
-            }
-            if let Some(aid) = appid {
-                matched_appids.insert(aid.to_ascii_lowercase());
-            }
-            if let Some(d) = dir_opt {
-                hop2.push(d);
-            }
+    for (item, clsid_low, progids, typelib, appid, dir_opt) in clsid_results {
+        hits.push(item);
+        matched_clsids.insert(clsid_low);
+        for p in progids {
+            matched_progids.insert(p.to_ascii_lowercase());
+        }
+        if let Some(tl) = typelib {
+            matched_typelibs.insert(tl.to_ascii_lowercase());
+        }
+        if let Some(aid) = appid {
+            matched_appids.insert(aid.to_ascii_lowercase());
+        }
+        if let Some(d) = dir_opt {
+            hop2.push(d);
         }
     }
 
@@ -1495,17 +1522,39 @@ fn walk_reg_key(
         let Ok((val_name, reg_val)) = val_res else {
             continue;
         };
-        let val_str = reg_val.to_string();
-        let matched = matcher
-            .match_text(&val_name)
-            .or_else(|| matcher.match_text(&val_str));
+        let mut matched = matcher.match_text(&val_name);
+        let mut val_str_opt: Option<String> = None;
+        if matched.is_none()
+            && matches!(
+                reg_val.vtype,
+                RegType::REG_SZ | RegType::REG_EXPAND_SZ | RegType::REG_MULTI_SZ
+            )
+        {
+            let s = reg_val.to_string();
+            matched = matcher.match_text(&s);
+            if matched.is_some() {
+                val_str_opt = Some(s);
+            }
+        }
 
         if let Some((conf, reason)) = matched {
             if conf == Confidence::Medium && mode == ScanMode::Safe {
                 continue;
             }
-            if let Some(dir) = extract_dir_from_reg_value(&val_str) {
-                hop2.push(dir);
+            let val_str = val_str_opt.unwrap_or_else(|| {
+                if matches!(
+                    reg_val.vtype,
+                    RegType::REG_SZ | RegType::REG_EXPAND_SZ | RegType::REG_MULTI_SZ
+                ) {
+                    reg_val.to_string()
+                } else {
+                    String::new()
+                }
+            });
+            if !val_str.is_empty() {
+                if let Some(dir) = extract_dir_from_reg_value(&val_str) {
+                    hop2.push(dir);
+                }
             }
             if let Some(dir) = extract_dir_from_reg_value(&val_name) {
                 hop2.push(dir);
@@ -1646,8 +1695,7 @@ fn scan_msi_database(
         ] {
             if let Ok(upgrade_root) = hklm.open_subkey_with_flags(upgrade_root_path, flags) {
                 for code_name in upgrade_root.enum_keys().flatten() {
-                    let sub_path = format!("{upgrade_root_path}\\{code_name}");
-                    if let Ok(sub) = hklm.open_subkey_with_flags(&sub_path, flags) {
+                    if let Ok(sub) = upgrade_root.open_subkey_with_flags(&code_name, flags) {
                         if sub.get_raw_value(packed_guid).is_ok() {
                             let val_count = sub.enum_values().take(2).count();
                             let value_name = if val_count <= 1 {
@@ -1657,7 +1705,7 @@ fn scan_msi_database(
                             };
                             hits.push(RegistryLeftover {
                                 hive: "HKLM".to_string(),
-                                key_path: sub_path,
+                                key_path: format!("{upgrade_root_path}\\{code_name}"),
                                 value_name,
                                 value_preview: String::new(),
                                 confidence: Confidence::High,
@@ -1715,30 +1763,34 @@ fn scan_msi_database(
                         let Ok(sub) = base.open_subkey_with_flags(comp_id, flags) else {
                             return local;
                         };
-                        let vals: Vec<(String, String)> = sub
-                            .enum_values()
-                            .flatten()
-                            .map(|(k, v)| (k, v.to_string()))
-                            .collect();
-                        if vals.is_empty() {
-                            return local;
-                        }
-                        let mut matched_vals = Vec::new();
-                        for (prod_id, raw_val) in &vals {
+                        let mut total_vals = 0usize;
+                        let mut matched_vals: Vec<(String, String, String)> = Vec::new();
+                        for (prod_id, rv) in sub.enum_values().flatten() {
+                            total_vals += 1;
                             let by_guid =
                                 packed_opt.is_some_and(|pg| prod_id.eq_ignore_ascii_case(pg));
-                            let norm_path = normalize_msi_component_path(raw_val);
-                            let by_path = !norm_path.is_empty()
-                                && matcher.matches_exact_path(&norm_path);
-                            if by_guid || by_path {
-                                matched_vals.push((prod_id.clone(), norm_path, raw_val.clone()));
+                            if by_guid {
+                                let raw_val = rv.to_string();
+                                let norm_path = normalize_msi_component_path(&raw_val);
+                                matched_vals.push((prod_id, norm_path, raw_val));
+                            } else if matcher.has_exact_paths()
+                                && matches!(
+                                    rv.vtype,
+                                    RegType::REG_SZ | RegType::REG_EXPAND_SZ
+                                )
+                            {
+                                let raw_val = rv.to_string();
+                                let norm_path = normalize_msi_component_path(&raw_val);
+                                if !norm_path.is_empty() && matcher.matches_exact_path(&norm_path) {
+                                    matched_vals.push((prod_id, norm_path, raw_val));
+                                }
                             }
                         }
                         if matched_vals.is_empty() {
                             return local;
                         }
                         let sub_path = format!("{comp_base}\\{comp_id}");
-                        if matched_vals.len() == vals.len() {
+                        if matched_vals.len() == total_vals {
                             let (_, ref norm_p, ref raw_p) = matched_vals[0];
                             let hop = resolve_msi_hop_path(norm_p);
                             local.push((
@@ -1866,32 +1918,17 @@ fn resolve_msi_hop_path(norm_path: &str) -> Option<String> {
     }
 }
 
-fn scan_filesystem(
+fn scan_filesystem_core(
     seeds: &AppSeeds,
     matcher: &TokenMatcher,
-    hop2_paths: &[String],
     mode: ScanMode,
-) -> (Vec<FileLeftover>, bool) {
+) -> Vec<FileLeftover> {
     let mut found: Vec<FileLeftover> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-
-    let mut push_item = |item: FileLeftover| {
-        if !is_protected_fs_path(&item.path) {
-            let key = item
-                .path
-                .to_string_lossy()
-                .trim_end_matches('\\')
-                .to_ascii_lowercase();
-            if seen.insert(key) {
-                found.push(item);
-            }
-        }
-    };
 
     for ep in &seeds.exact_paths {
         let p = PathBuf::from(ep);
-        if p.exists() {
-            push_item(FileLeftover {
+        if p.exists() && !is_protected_fs_path(&p) {
+            found.push(FileLeftover {
                 is_dir: p.is_dir(),
                 path: p,
                 size_bytes: 0,
@@ -1904,8 +1941,8 @@ fn scan_filesystem(
 
     for p_str in &seeds.inno_paths {
         let p = PathBuf::from(p_str);
-        if p.exists() {
-            push_item(FileLeftover {
+        if p.exists() && !is_protected_fs_path(&p) {
+            found.push(FileLeftover {
                 is_dir: p.is_dir(),
                 path: p,
                 size_bytes: 0,
@@ -1916,10 +1953,58 @@ fn scan_filesystem(
         }
     }
 
+    let volumes = enumerate_fixed_drives(seeds.install_location.as_deref());
+
+    let (((vs_common, shortcuts), (traces_wer, tasks)), volume_hits) = rayon::join(
+        || {
+            rayon::join(
+                || {
+                    rayon::join(
+                        || scan_virtual_store_common_and_profile(seeds, matcher, mode),
+                        || scan_shortcuts(matcher),
+                    )
+                },
+                || {
+                    rayon::join(
+                        || scan_prefetch_crashdumps_and_wer(seeds, matcher),
+                        || scan_scheduled_tasks(matcher),
+                    )
+                },
+            )
+        },
+        || {
+            let mft_results: Vec<Result<Vec<FileLeftover>, String>> = volumes
+                .par_iter()
+                .map(|&vol| scan_ntfs_mft(vol, matcher, mode))
+                .collect();
+            let mut used_mft = false;
+            let mut hits = Vec::new();
+            for res in mft_results {
+                if let Ok(h) = res {
+                    used_mft = true;
+                    hits.extend(h);
+                }
+            }
+            if !used_mft {
+                hits.extend(scan_filesystem_walkdir(matcher, mode));
+            }
+            hits
+        },
+    );
+
+    found.extend(vs_common);
+    found.extend(shortcuts);
+    found.extend(traces_wer);
+    found.extend(tasks);
+    found.extend(volume_hits);
+    found
+}
+
+fn finalize_filesystem_hits(found: &mut Vec<FileLeftover>, hop2_paths: &[String]) {
     for hp in hop2_paths {
         let p = PathBuf::from(hp);
-        if p.exists() {
-            push_item(FileLeftover {
+        if p.exists() && !is_protected_fs_path(&p) {
+            found.push(FileLeftover {
                 is_dir: p.is_dir(),
                 path: p,
                 size_bytes: 0,
@@ -1930,57 +2015,28 @@ fn scan_filesystem(
         }
     }
 
-    let ((vs_common, shortcuts), (traces_wer, tasks)) = rayon::join(
-        || {
-            rayon::join(
-                || scan_virtual_store_common_and_profile(seeds, matcher, mode),
-                || scan_shortcuts(matcher),
-            )
-        },
-        || {
-            rayon::join(
-                || scan_prefetch_crashdumps_and_wer(seeds, matcher),
-                || scan_scheduled_tasks(matcher),
-            )
-        },
-    );
-
-    for item in vs_common
-        .into_iter()
-        .chain(shortcuts)
-        .chain(traces_wer)
-        .chain(tasks)
-    {
-        push_item(item);
-    }
-
-    let volumes = enumerate_fixed_drives(seeds.install_location.as_deref());
-    let mut used_mft = false;
-    let mut mft_hits = Vec::new();
-    for vol in &volumes {
-        if let Ok(hits) = scan_ntfs_mft(*vol, matcher, mode) {
-            used_mft = true;
-            mft_hits.extend(hits);
+    let mut seen: HashSet<String> = HashSet::with_capacity(found.len());
+    let mut deduped = Vec::with_capacity(found.len());
+    for item in found.drain(..) {
+        if !is_protected_fs_path(&item.path) {
+            let key = item
+                .path
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .to_ascii_lowercase();
+            if seen.insert(key) {
+                deduped.push(item);
+            }
         }
     }
 
-    if used_mft {
-        for item in mft_hits {
-            push_item(item);
-        }
-    } else {
-        for item in scan_filesystem_walkdir(matcher, mode) {
-            push_item(item);
-        }
-    }
-
-    let mut collapsed = collapse_nested_paths(found);
+    let mut collapsed = collapse_nested_paths(deduped);
     collapsed.par_iter_mut().for_each(|item| {
         if item.size_bytes == 0 {
             item.size_bytes = compute_path_size(&item.path);
         }
     });
-    (collapsed, used_mft)
+    *found = collapsed;
 }
 
 fn scan_virtual_store_common_and_profile(
@@ -2187,7 +2243,7 @@ fn scan_ntfs_mft(
     let mut buf = vec![0u8; 1024 * 1024];
     let mut bytes_returned: u32 = 0;
 
-    let mut nodes: HashMap<u64, (u64, String, bool)> = HashMap::with_capacity(98_304);
+    let mut nodes: HashMap<u64, (u64, String, bool)> = HashMap::with_capacity(131_072);
     let mut candidate_frns: Vec<(u64, Confidence, String)> = Vec::new();
     let mut name_buf = String::with_capacity(260);
 
@@ -2228,8 +2284,14 @@ fn scan_ntfs_mft(
                     )
                 };
                 name_buf.clear();
-                for ch in std::char::decode_utf16(u16_slice.iter().copied()) {
-                    name_buf.push(ch.unwrap_or('\u{FFFD}'));
+                if u16_slice.iter().all(|&u| u < 0x80) {
+                    for &u in u16_slice {
+                        name_buf.push(u as u8 as char);
+                    }
+                } else {
+                    for ch in std::char::decode_utf16(u16_slice.iter().copied()) {
+                        name_buf.push(ch.unwrap_or('\u{FFFD}'));
+                    }
                 }
                 let is_dir = (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
                 let frn = rec.FileReferenceNumber & 0x0000_FFFF_FFFF_FFFF;
@@ -2266,14 +2328,14 @@ fn scan_ntfs_mft(
         let Some((full_path, is_dir)) = reconstruct_mft_path(frn, &nodes, &drive_prefix) else {
             continue;
         };
-        if !full_path.exists() || is_protected_fs_path(&full_path) {
-            continue;
-        }
         let lower = full_path.to_string_lossy().to_ascii_lowercase();
         if !is_allowed_mft_app_path(&lower, is_dir) {
             continue;
         }
         if mode != ScanMode::Advanced && is_noisy_non_app_path(&lower) {
+            continue;
+        }
+        if is_protected_fs_path(&full_path) || !full_path.exists() {
             continue;
         }
         let selected = match mode {
@@ -2498,9 +2560,7 @@ fn scan_shortcuts(matcher: &TokenMatcher) -> Vec<FileLeftover> {
         }
     }
 
-    let mut out = Vec::new();
-    let mut start_menu_parents: HashSet<PathBuf> = HashSet::new();
-
+    let mut candidates: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     for (dir, is_start_menu) in dirs {
         for entry in WalkDir::new(&dir).max_depth(4).into_iter().flatten() {
             if !entry.file_type().is_file() {
@@ -2511,63 +2571,82 @@ fn scan_shortcuts(matcher: &TokenMatcher) -> Vec<FileLeftover> {
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("lnk") || e.eq_ignore_ascii_case("url"));
-            if !ext_ok {
-                continue;
+            if ext_ok {
+                candidates.push((path.to_path_buf(), dir.clone(), is_start_menu));
             }
-            let fname = entry.file_name().to_string_lossy();
+        }
+    }
+
+    let results: Vec<(Vec<FileLeftover>, Option<PathBuf>)> = candidates
+        .into_par_iter()
+        .filter_map(|(path, dir, is_start_menu)| {
+            let fname = path.file_name()?.to_string_lossy();
             let mut matched = matcher
                 .match_text(&fname)
                 .map(|(c, r)| (c, format!("Shortcut name: {r}")));
             let mut target_dir: Option<PathBuf> = None;
 
-            if let Ok(bytes) = fs::read(path) {
-                for candidate in extract_lnk_paths(&bytes) {
-                    if let Some((c, r)) = matcher.match_text(&candidate) {
-                        if matched.is_none() {
-                            matched = Some((c, format!("Shortcut target: {r}")));
-                        }
-                        let tp = PathBuf::from(&candidate);
-                        let dir_cand = if tp.is_dir() {
-                            Some(tp)
-                        } else {
-                            tp.parent().map(|p| p.to_path_buf())
-                        };
-                        if let Some(dc) = dir_cand {
-                            if dc.exists() && !is_protected_fs_path(&dc) {
-                                target_dir = Some(dc);
+            if fs::metadata(&path).map(|m| m.len() <= 65_536).unwrap_or(false) {
+                if let Ok(bytes) = fs::read(&path) {
+                    for candidate in extract_lnk_paths(&bytes) {
+                        if let Some((c, r)) = matcher.match_text(&candidate) {
+                            if matched.is_none() {
+                                matched = Some((c, format!("Shortcut target: {r}")));
+                            }
+                            let tp = PathBuf::from(&candidate);
+                            let dir_cand = if tp.is_dir() {
+                                Some(tp)
+                            } else {
+                                tp.parent().map(|p| p.to_path_buf())
+                            };
+                            if let Some(dc) = dir_cand {
+                                if dc.exists() && !is_protected_fs_path(&dc) {
+                                    target_dir = Some(dc);
+                                }
                             }
                         }
                     }
                 }
             }
 
-            if let Some((conf, reason)) = matched {
-                if is_start_menu {
-                    if let Some(parent) = path.parent() {
-                        if parent != dir && !is_system_start_menu_folder(parent) {
-                            start_menu_parents.insert(parent.to_path_buf());
-                        }
+            let (conf, reason) = matched?;
+            let mut parent_opt = None;
+            if is_start_menu {
+                if let Some(parent) = path.parent() {
+                    if parent != dir && !is_system_start_menu_folder(parent) {
+                        parent_opt = Some(parent.to_path_buf());
                     }
                 }
-                out.push(FileLeftover {
-                    size_bytes: 0,
-                    path: path.to_path_buf(),
-                    is_dir: false,
-                    confidence: conf,
-                    reason,
-                    selected: conf == Confidence::High,
-                });
-                if let Some(td) = target_dir {
-                    out.push(FileLeftover {
-                        size_bytes: 0,
-                        path: td,
-                        is_dir: true,
-                        confidence: Confidence::High,
-                        reason: "Connected shortcut target directory".to_string(),
-                        selected: true,
-                    });
-                }
             }
+            let mut local = Vec::with_capacity(2);
+            local.push(FileLeftover {
+                size_bytes: 0,
+                path,
+                is_dir: false,
+                confidence: conf,
+                reason,
+                selected: conf == Confidence::High,
+            });
+            if let Some(td) = target_dir {
+                local.push(FileLeftover {
+                    size_bytes: 0,
+                    path: td,
+                    is_dir: true,
+                    confidence: Confidence::High,
+                    reason: "Connected shortcut target directory".to_string(),
+                    selected: true,
+                });
+            }
+            Some((local, parent_opt))
+        })
+        .collect();
+
+    let mut out = Vec::new();
+    let mut start_menu_parents: HashSet<PathBuf> = HashSet::new();
+    for (items, parent_opt) in results {
+        out.extend(items);
+        if let Some(p) = parent_opt {
+            start_menu_parents.insert(p);
         }
     }
 
@@ -2769,53 +2848,61 @@ fn scan_scheduled_tasks(matcher: &TokenMatcher) -> Vec<FileLeftover> {
     if !tasks_dir.is_dir() {
         return Vec::new();
     }
-    let mut out = Vec::new();
-    for entry in WalkDir::new(&tasks_dir).max_depth(3).into_iter().flatten() {
-        if !entry.file_type().is_file() {
-            continue;
-        }
+    let mut task_files: Vec<PathBuf> = Vec::new();
+    let mut it = WalkDir::new(&tasks_dir).max_depth(3).into_iter();
+    while let Some(Ok(entry)) = it.next() {
         let path = entry.path();
-        if path
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains("\\microsoft\\windows\\")
-        {
+        if entry.file_type().is_dir() {
+            if entry.depth() == 2
+                && entry
+                    .file_name()
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("Windows")
+                && path
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("Microsoft"))
+            {
+                it.skip_current_dir();
+            }
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
-            continue;
-        };
-        if meta.len() > 256 * 1024 {
-            continue;
-        }
-        let fname = entry.file_name().to_string_lossy();
-        if let Some((Confidence::High, reason)) = matcher.match_text(&fname) {
-            out.push(FileLeftover {
-                path: path.to_path_buf(),
-                is_dir: false,
-                size_bytes: meta.len(),
-                confidence: Confidence::High,
-                reason: format!("Scheduled task: {reason}"),
-                selected: true,
-            });
-            continue;
-        }
-        let Ok(bytes) = fs::read(path) else {
-            continue;
-        };
-        let text = decode_task_xml(&bytes);
-        if let Some((Confidence::High, reason)) = matcher.match_text(&text) {
-            out.push(FileLeftover {
-                path: path.to_path_buf(),
-                is_dir: false,
-                size_bytes: meta.len(),
-                confidence: Confidence::High,
-                reason: format!("Scheduled task XML: {reason}"),
-                selected: true,
-            });
-        }
+        task_files.push(path.to_path_buf());
     }
-    out
+
+    task_files
+        .into_par_iter()
+        .filter_map(|path| {
+            let meta = fs::metadata(&path).ok()?;
+            if meta.len() > 256 * 1024 {
+                return None;
+            }
+            let fname = path.file_name()?.to_string_lossy();
+            if let Some((Confidence::High, reason)) = matcher.match_text(&fname) {
+                return Some(FileLeftover {
+                    path,
+                    is_dir: false,
+                    size_bytes: meta.len(),
+                    confidence: Confidence::High,
+                    reason: format!("Scheduled task: {reason}"),
+                    selected: true,
+                });
+            }
+            let bytes = fs::read(&path).ok()?;
+            let text = decode_task_xml(&bytes);
+            if let Some((Confidence::High, reason)) = matcher.match_text(&text) {
+                return Some(FileLeftover {
+                    path,
+                    is_dir: false,
+                    size_bytes: meta.len(),
+                    confidence: Confidence::High,
+                    reason: format!("Scheduled task XML: {reason}"),
+                    selected: true,
+                });
+            }
+            None
+        })
+        .collect()
 }
 
 fn decode_task_xml(bytes: &[u8]) -> String {
@@ -2990,6 +3077,11 @@ fn is_noisy_non_app_path(lower: &str) -> bool {
 }
 
 fn is_protected_registry_path(path: &str) -> bool {
+    if !path.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"microsoft"))
+        && !path.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"policies"))
+    {
+        return false;
+    }
     let lower = path.to_ascii_lowercase();
     let rel = if lower.starts_with("s-1-5-") {
         lower.split_once('\\').map(|(_, r)| r).unwrap_or(&lower)

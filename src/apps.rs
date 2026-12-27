@@ -937,20 +937,23 @@ fn expand_env_vars(input: &str) -> String {
 
 fn normalize_msi_command(cmd: &str, quiet: bool) -> String {
     let lower = cmd.to_lowercase();
-    if !lower.contains("msiexec") {
-        return cmd.to_string();
-    }
     let mut result = cmd.to_string();
-    if quiet {
-        if let Some(pos) = lower.find("/i") {
-            let after = lower.as_bytes().get(pos + 2).copied().unwrap_or(b' ');
-            if after == b' ' || after == b'{' {
-                result.replace_range(pos..pos + 2, "/X");
+    if lower.contains("msiexec") {
+        if quiet {
+            if let Some(pos) = lower.find("/i") {
+                let after = lower.as_bytes().get(pos + 2).copied().unwrap_or(b' ');
+                if after == b' ' || after == b'{' {
+                    result.replace_range(pos..pos + 2, "/X");
+                }
+            }
+            if !lower.contains("/q") {
+                result.push_str(" /qn /norestart");
             }
         }
-        if !lower.contains("/q") {
-            result.push_str(" /qn /norestart");
-        }
+        return result;
+    }
+    if quiet && lower.contains("unins00") && !lower.contains("silent") {
+        result.push_str(" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART");
     }
     result
 }

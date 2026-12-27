@@ -18,8 +18,8 @@ use apps::{
     uninstall_windows_app, InstalledApp, WindowsStoreApp,
 };
 use cleaner::{
-    backups_root_dir, execute_cleanup, remove_uninstall_entry, terminate_app_processes,
-    CleanupResult,
+    backups_root_dir, execute_cleanup, load_settings, remove_uninstall_entry, save_settings,
+    terminate_app_processes, AppSettings, CleanupResult,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Pos2,
@@ -39,9 +39,10 @@ use theme::{
     anim_time, apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_in_out_cubic,
     ease_out_cubic, ensure_smooth_drag_hook, fluent_checkbox, http_get_https, lerp_color,
     load_logo_texture, load_window_icon, open_external_url, prefers_reduced_motion, primary_button,
-    segmented_control, show_fatal_error, toolbar_button, ACCENT_BLUE, ACCENT_SUCCESS, ANIM_FAST,
-    ANIM_MED, ANIM_SLOW, ANIM_VIEW, BG_CHROME, BG_GRID, BG_HEADER, BG_HOVER, BG_INPUT, BG_ROW_ALT,
-    BG_SELECTED, BORDER_CONTROL, BORDER_GRID, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    segmented_control, show_fatal_error, toolbar_button, paint_glow_scrollbar,
+    play_startup_logo_splash, ACCENT_BLUE, ACCENT_SUCCESS, ANIM_FAST, ANIM_MED, ANIM_SLOW,
+    ANIM_VIEW, BG_CHROME, BG_GRID, BG_HEADER, BG_HOVER, BG_INPUT, BG_ROW_ALT, BG_SELECTED,
+    BORDER_CONTROL, BORDER_GRID, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const BG_RECENT: Color32 = Color32::from_rgb(38, 28, 56);
@@ -98,6 +99,8 @@ struct PortableApp {
     store_rx: Option<Receiver<Vec<WindowsStoreApp>>>,
     update_rx: Option<Receiver<UpdateStatus>>,
     update_status: UpdateStatus,
+    checking_updates: bool,
+    update_check_started: Option<std::time::Instant>,
     apps: Vec<InstalledApp>,
     row_cache: Vec<RowCache>,
     filtered_indices: Vec<usize>,
@@ -126,6 +129,7 @@ struct PortableApp {
     confirm: Option<ConfirmKind>,
     closing_modal: Option<(String, String, &'static str, bool)>,
     show_about: bool,
+    saved_settings: AppSettings,
 }
 
 struct RowCache {
@@ -138,10 +142,15 @@ struct RowCache {
 }
 
 impl PortableApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, apps: Vec<InstalledApp>) -> Self {
         apply_enterprise_dark_theme(&cc.egui_ctx);
         let logo = load_logo_texture(&cc.egui_ctx);
-        let apps = enumerate_installed_apps();
+        let saved = load_settings();
+        let tab = if saved.portable_store_tab {
+            PortableTab::StoreApps
+        } else {
+            PortableTab::Desktop
+        };
         let mut app = Self {
             logo,
             icons: HashMap::new(),
@@ -151,6 +160,8 @@ impl PortableApp {
             store_rx: None,
             update_rx: None,
             update_status: UpdateStatus::Idle,
+            checking_updates: false,
+            update_check_started: None,
             apps,
             row_cache: Vec::new(),
             filtered_indices: Vec::new(),
@@ -159,7 +170,7 @@ impl PortableApp {
             store_apps: Vec::new(),
             filtered_store_indices: Vec::new(),
             store_cache_dirty: true,
-            tab: PortableTab::Desktop,
+            tab,
             last_view_change: -10.0,
             sort_col: SortCol::Name,
             sort_asc: true,
@@ -168,7 +179,7 @@ impl PortableApp {
             focus_search: false,
             selected_id: None,
             selected_store: None,
-            use_quarantine: true,
+            use_quarantine: saved.use_quarantine,
             busy_label: None,
             status_line: String::new(),
             worker_rx: None,
@@ -179,6 +190,7 @@ impl PortableApp {
             confirm: None,
             closing_modal: None,
             show_about: false,
+            saved_settings: saved,
         };
         app.rebuild_row_cache();
         app.spawn_icon_loader();
@@ -302,6 +314,8 @@ impl PortableApp {
     fn spawn_update_check(&mut self) {
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
+        self.checking_updates = true;
+        self.update_check_started = Some(std::time::Instant::now());
         thread::spawn(move || {
             let status = check_latest_release();
             let _ = tx.send(status);
@@ -521,10 +535,40 @@ impl PortableApp {
         }
 
         if let Some(rx) = &self.update_rx {
-            if let Ok(st) = rx.try_recv() {
-                self.update_status = st;
-                self.update_rx = None;
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(st) => {
+                    self.update_status = st;
+                    self.checking_updates = false;
+                    self.update_check_started = None;
+                    self.update_rx = None;
+                    if self.status_line == "Checking for updates..." {
+                        self.status_line.clear();
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.checking_updates = false;
+                    self.update_check_started = None;
+                    self.update_rx = None;
+                    if self.status_line == "Checking for updates..." {
+                        self.status_line.clear();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(started) = self.update_check_started {
+                        if started.elapsed() >= std::time::Duration::from_secs(10) {
+                            self.checking_updates = false;
+                            self.update_check_started = None;
+                            self.update_rx = None;
+                            if self.status_line == "Checking for updates..." {
+                                self.status_line.clear();
+                            }
+                            ctx.request_repaint();
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                    }
+                }
             }
         }
 
@@ -825,11 +869,10 @@ impl eframe::App for PortableApp {
                     ui.menu_button("Help", |ui| {
                         if ui.button("Check for Updates").clicked() {
                             self.spawn_update_check();
-                            self.status_line = "Checking for updates...".to_string();
                             ui.close_menu();
                         }
                         if ui.button("GitHub Repository").clicked() {
-                            open_url("https://github.com/waybetterui/unsnail");
+                            open_url("https://github.com/futurist4/unsnail");
                             ui.close_menu();
                         }
                         ui.separator();
@@ -1071,18 +1114,33 @@ impl eframe::App for PortableApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let UpdateStatus::Available { version, url } = &self.update_status {
-                            let url_clone = url.clone();
-                            if ui
-                                .link(
-                                    RichText::new(format!("Update v{version}"))
-                                        .size(11.5)
-                                        .color(ACCENT_BLUE),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                open_url(&url_clone);
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if self.checking_updates {
+                            ui.label(
+                                RichText::new("Checking for updates...")
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            if let UpdateStatus::Available { version, url } = &self.update_status {
+                                let url_clone = url.clone();
+                                if ui
+                                    .link(
+                                        RichText::new(format!("Update v{version}"))
+                                            .size(11.0)
+                                            .color(ACCENT_BLUE),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_url(&url_clone);
+                                }
                             }
                         }
                     });
@@ -1118,6 +1176,13 @@ impl eframe::App for PortableApp {
             });
 
         self.render_confirm_modal(ctx);
+        if self.saved_settings.use_quarantine != self.use_quarantine
+            || self.saved_settings.portable_store_tab != (self.tab == PortableTab::StoreApps)
+        {
+            self.saved_settings.use_quarantine = self.use_quarantine;
+            self.saved_settings.portable_store_tab = self.tab == PortableTab::StoreApps;
+            save_settings(&self.saved_settings);
+        }
         if self.show_about {
             let mut open = true;
             egui::Window::new("About UnSnail Portable")
@@ -1152,7 +1217,7 @@ impl eframe::App for PortableApp {
                         });
                     });
                     ui.add_space(10.0);
-                    ui.label(RichText::new("Created by waybetterui").size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("Created by futurista").size(11.5).color(TEXT_MUTED));
                 });
             if !open {
                 self.show_about = false;
@@ -1226,7 +1291,7 @@ impl PortableApp {
         let mut next_sel = self.selected_id.clone();
         let mut trigger: Option<ConfirmKind> = None;
 
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("portable_desktop_scroll")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1372,6 +1437,7 @@ impl PortableApp {
                     });
                 }
             });
+        paint_glow_scrollbar(ui, &scroll_out, true);
 
         self.selected_id = next_sel;
         if let Some(c) = trigger {
@@ -1426,7 +1492,7 @@ impl PortableApp {
         let mut next_sel = self.selected_store.clone();
         let mut trigger: Option<ConfirmKind> = None;
 
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("portable_store_scroll")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1523,6 +1589,7 @@ impl PortableApp {
                     });
                 }
             });
+        paint_glow_scrollbar(ui, &scroll_out, true);
 
         self.selected_store = next_sel;
         if let Some(c) = trigger {
@@ -1619,7 +1686,7 @@ impl PortableApp {
                 });
         }
 
-        egui::ScrollArea::vertical()
+        let lo_out = egui::ScrollArea::vertical()
             .id_salt("p_lo_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1673,6 +1740,7 @@ impl PortableApp {
                     }
                 }
             });
+        paint_glow_scrollbar(ui, &lo_out, false);
 
         if go_back {
             self.report = None;
@@ -1997,7 +2065,7 @@ fn export_apps_html(apps: &[InstalledApp]) -> Result<std::path::PathBuf, String>
     }
 
     html.push_str(&format!(
-        "</tbody></table></div><div class=\"snail-stage\" id=\"snailStage\" aria-hidden=\"true\"><div class=\"snail-trail\" id=\"snailTrail\"></div><div class=\"snail-wrap\" id=\"snail\" title=\"Click to boost\"><svg class=\"snail-svg\" viewBox=\"0 0 64 36\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g class=\"snail-body\"><path d=\"M7 31C11 32 45 32 51 29.5C55 27.8 55.5 23 51.5 21.5C47.5 20 44.5 22.5 41 24.5C34 28.5 14 27 7 31Z\" fill=\"#a78bfa\"/><circle cx=\"49.5\" cy=\"24.5\" r=\"1.2\" fill=\"#141416\"/></g><g class=\"snail-ant\"><path d=\"M49 21.5L53.5 14.5\" stroke=\"#a78bfa\" stroke-width=\"1.8\" stroke-linecap=\"round\"/><circle cx=\"54\" cy=\"13.8\" r=\"1.7\" fill=\"#c4b5fd\"/><path d=\"M51.5 22.5L57 17.5\" stroke=\"#a78bfa\" stroke-width=\"1.6\" stroke-linecap=\"round\"/><circle cx=\"57.5\" cy=\"17\" r=\"1.4\" fill=\"#c4b5fd\"/></g><g class=\"snail-shell\"><circle cx=\"27\" cy=\"18\" r=\"12.5\" fill=\"#7c3aed\" stroke=\"#c4b5fd\" stroke-width=\"1.6\"/><path d=\"M27 18C27 15.2 29.5 13.5 31.8 14.8C34.2 16.2 34 20.2 31.2 22.2C27.8 24.6 22.4 23.2 20.6 19C18.6 14.4 21.6 9.5 26.8 9.2\" stroke=\"#ede9fe\" stroke-width=\"1.8\" stroke-linecap=\"round\"/></g></svg></div></div><footer><span>Generated by UnSnail v{version}</span><span>Created by <a href=\"https://github.com/waybetterui/unsnail\" target=\"_blank\" rel=\"noopener noreferrer\">waybetterui</a></span></footer></div><script>const q=document.getElementById('q'),tb=document.querySelector('#t tbody'),sh=document.getElementById('shown'),rows=[...tb.rows],ths=[...document.querySelectorAll('#t thead th')];q.addEventListener('input',()=>{{const v=q.value.trim().toLowerCase();let n=0;for(const r of rows){{const m=!v||r.textContent.toLowerCase().includes(v);r.style.display=m?'':'none';if(m)n++;}}sh.textContent=n+' of '+rows.length+' programs';}});let sc=0,sa=true;ths.forEach(th=>th.addEventListener('click',()=>{{const c=+th.dataset.col,tp=th.dataset.type;sa=sc===c?!sa:tp==='str';sc=c;ths.forEach(x=>x.classList.remove('asc','desc'));th.classList.add(sa?'asc':'desc');rows.sort((a,b)=>{{const av=a.cells[c].dataset.v??a.cells[c].textContent.trim().toLowerCase(),bv=b.cells[c].dataset.v??b.cells[c].textContent.trim().toLowerCase();const d=tp==='num'?(+av)-(+bv):av.localeCompare(bv);return sa?d:-d;}});rows.forEach(r=>tb.appendChild(r));}}));(()=>{{const stage=document.getElementById('snailStage'),el=document.getElementById('snail'),trail=document.getElementById('snailTrail');if(!stage||!el||matchMedia('(prefers-reduced-motion:reduce)').matches)return;let x=-48,speed=28,boost=0,paused=false,last=performance.now();el.addEventListener('mouseenter',()=>{{paused=true;el.classList.add('paused');}});el.addEventListener('mouseleave',()=>{{paused=false;el.classList.remove('paused');}});el.addEventListener('click',()=>{{boost=140;}});function tick(now){{const dt=Math.min((now-last)/1000,.05);last=now;if(!paused){{boost=Math.max(0,boost-180*dt);x+=(speed+boost)*dt;const maxX=stage.clientWidth+12;if(x>maxX)x=-48;el.style.transform='translate3d('+x.toFixed(2)+'px,0,0)';trail.style.width=Math.max(0,x+12).toFixed(1)+'px';}}requestAnimationFrame(tick);}}requestAnimationFrame(tick);}})();</script></body></html>"
+        "</tbody></table></div><div class=\"snail-stage\" id=\"snailStage\" aria-hidden=\"true\"><div class=\"snail-trail\" id=\"snailTrail\"></div><div class=\"snail-wrap\" id=\"snail\" title=\"Click to boost\"><svg class=\"snail-svg\" viewBox=\"0 0 64 36\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g class=\"snail-body\"><path d=\"M7 31C11 32 45 32 51 29.5C55 27.8 55.5 23 51.5 21.5C47.5 20 44.5 22.5 41 24.5C34 28.5 14 27 7 31Z\" fill=\"#a78bfa\"/><circle cx=\"49.5\" cy=\"24.5\" r=\"1.2\" fill=\"#141416\"/></g><g class=\"snail-ant\"><path d=\"M49 21.5L53.5 14.5\" stroke=\"#a78bfa\" stroke-width=\"1.8\" stroke-linecap=\"round\"/><circle cx=\"54\" cy=\"13.8\" r=\"1.7\" fill=\"#c4b5fd\"/><path d=\"M51.5 22.5L57 17.5\" stroke=\"#a78bfa\" stroke-width=\"1.6\" stroke-linecap=\"round\"/><circle cx=\"57.5\" cy=\"17\" r=\"1.4\" fill=\"#c4b5fd\"/></g><g class=\"snail-shell\"><circle cx=\"27\" cy=\"18\" r=\"12.5\" fill=\"#7c3aed\" stroke=\"#c4b5fd\" stroke-width=\"1.6\"/><path d=\"M27 18C27 15.2 29.5 13.5 31.8 14.8C34.2 16.2 34 20.2 31.2 22.2C27.8 24.6 22.4 23.2 20.6 19C18.6 14.4 21.6 9.5 26.8 9.2\" stroke=\"#ede9fe\" stroke-width=\"1.8\" stroke-linecap=\"round\"/></g></svg></div></div><footer><span>Generated by UnSnail v{version}</span><span>Created by <a href=\"https://github.com/futurist4/unsnail\" target=\"_blank\" rel=\"noopener noreferrer\">futurista</a></span></footer></div><script>const q=document.getElementById('q'),tb=document.querySelector('#t tbody'),sh=document.getElementById('shown'),rows=[...tb.rows],ths=[...document.querySelectorAll('#t thead th')];q.addEventListener('input',()=>{{const v=q.value.trim().toLowerCase();let n=0;for(const r of rows){{const m=!v||r.textContent.toLowerCase().includes(v);r.style.display=m?'':'none';if(m)n++;}}sh.textContent=n+' of '+rows.length+' programs';}});let sc=0,sa=true;ths.forEach(th=>th.addEventListener('click',()=>{{const c=+th.dataset.col,tp=th.dataset.type;sa=sc===c?!sa:tp==='str';sc=c;ths.forEach(x=>x.classList.remove('asc','desc'));th.classList.add(sa?'asc':'desc');rows.sort((a,b)=>{{const av=a.cells[c].dataset.v??a.cells[c].textContent.trim().toLowerCase(),bv=b.cells[c].dataset.v??b.cells[c].textContent.trim().toLowerCase();const d=tp==='num'?(+av)-(+bv):av.localeCompare(bv);return sa?d:-d;}});rows.forEach(r=>tb.appendChild(r));}}));(()=>{{const stage=document.getElementById('snailStage'),el=document.getElementById('snail'),trail=document.getElementById('snailTrail');if(!stage||!el||matchMedia('(prefers-reduced-motion:reduce)').matches)return;let x=-48,speed=28,boost=0,paused=false,last=performance.now();el.addEventListener('mouseenter',()=>{{paused=true;el.classList.add('paused');}});el.addEventListener('mouseleave',()=>{{paused=false;el.classList.remove('paused');}});el.addEventListener('click',()=>{{boost=140;}});function tick(now){{const dt=Math.min((now-last)/1000,.05);last=now;if(!paused){{boost=Math.max(0,boost-180*dt);x+=(speed+boost)*dt;const maxX=stage.clientWidth+12;if(x>maxX)x=-48;el.style.transform='translate3d('+x.toFixed(2)+'px,0,0)';trail.style.width=Math.max(0,x+12).toFixed(1)+'px';}}requestAnimationFrame(tick);}}requestAnimationFrame(tick);}})();</script></body></html>"
     ));
 
     std::fs::write(&out_path, html).map_err(|e| format!("Failed to write HTML export: {e}"))?;
@@ -2005,7 +2073,7 @@ fn export_apps_html(apps: &[InstalledApp]) -> Result<std::path::PathBuf, String>
 }
 
 fn check_latest_release() -> UpdateStatus {
-    let Some(bytes) = http_get_https("api.github.com", "/repos/waybetterui/unsnail/releases/latest")
+    let Some(bytes) = http_get_https("api.github.com", "/repos/futurist4/unsnail/releases/latest")
     else {
         return UpdateStatus::Idle;
     };
@@ -2018,7 +2086,7 @@ fn check_latest_release() -> UpdateStatus {
     let url = val
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/waybetterui/unsnail/releases/latest");
+        .unwrap_or("https://github.com/futurist4/unsnail/releases/latest");
     let latest = tag.trim().trim_start_matches('v');
     let current = env!("CARGO_PKG_VERSION");
     if is_newer_version(latest, current) {
@@ -2044,6 +2112,10 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 }
 
 fn main() -> eframe::Result<()> {
+    let preload = thread::spawn(enumerate_installed_apps);
+    play_startup_logo_splash();
+    let preloaded_apps = preload.join().unwrap_or_else(|_| enumerate_installed_apps());
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("UnSnail Portable")
         .with_inner_size([560.0, 560.0])
@@ -2063,7 +2135,7 @@ fn main() -> eframe::Result<()> {
     if let Err(e) = eframe::run_native(
         "UnSnail Portable",
         options,
-        Box::new(|cc| Ok(Box::new(PortableApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(PortableApp::new(cc, preloaded_apps)))),
     ) {
         show_fatal_error(&format!("Failed to start UnSnail Portable: {e}"));
         return Err(e);
