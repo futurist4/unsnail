@@ -36,12 +36,12 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use theme::{
-    apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_out_cubic,
-    ensure_smooth_drag_hook, fluent_checkbox, http_get_https, lerp_color, load_logo_texture,
-    load_window_icon, open_external_url, primary_button, segmented_control, show_fatal_error,
-    toolbar_button, ACCENT_BLUE, ACCENT_SUCCESS, ANIM_FAST, ANIM_MED, ANIM_VIEW, BG_CHROME, BG_GRID,
-    BG_HEADER, BG_HOVER, BG_ROW_ALT, BG_SELECTED, BORDER_CONTROL, BORDER_GRID, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_time, apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_in_out_cubic,
+    ease_out_cubic, ensure_smooth_drag_hook, fluent_checkbox, http_get_https, lerp_color,
+    load_logo_texture, load_window_icon, open_external_url, prefers_reduced_motion, primary_button,
+    segmented_control, show_fatal_error, toolbar_button, ACCENT_BLUE, ACCENT_SUCCESS, ANIM_FAST,
+    ANIM_MED, ANIM_SLOW, ANIM_VIEW, BG_CHROME, BG_GRID, BG_HEADER, BG_HOVER, BG_INPUT, BG_ROW_ALT,
+    BG_SELECTED, BORDER_CONTROL, BORDER_GRID, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const BG_RECENT: Color32 = Color32::from_rgb(38, 28, 56);
@@ -124,6 +124,7 @@ struct PortableApp {
     leftover_tab: LeftoverTab,
     last_cleanup: Option<CleanupResult>,
     confirm: Option<ConfirmKind>,
+    closing_modal: Option<(String, String, &'static str, bool)>,
     show_about: bool,
 }
 
@@ -176,6 +177,7 @@ impl PortableApp {
             leftover_tab: LeftoverTab::Files,
             last_cleanup: None,
             confirm: None,
+            closing_modal: None,
             show_about: false,
         };
         app.rebuild_row_cache();
@@ -622,12 +624,12 @@ impl eframe::App for PortableApp {
         });
 
         egui::TopBottomPanel::top("portable_menu")
-            .exact_height(26.0)
+            .exact_height(30.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(BG_CHROME)
-                    .inner_margin(Margin::symmetric(6, 0)),
+                    .inner_margin(Margin::symmetric(8, 0)),
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -839,6 +841,7 @@ impl eframe::App for PortableApp {
                     });
                     if self.report.is_none() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let (btn_rect, resp) =
                                 ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                             let resp = resp
@@ -847,17 +850,22 @@ impl eframe::App for PortableApp {
                             let hov_t = ease_out_cubic(ctx.animate_bool_with_time(
                                 egui::Id::new("p_lens_hov"),
                                 resp.hovered(),
-                                ANIM_FAST,
+                                anim_time(ANIM_FAST),
                             ));
-                            let act_t = ease_out_cubic(ctx.animate_bool_with_time(
-                                egui::Id::new("p_lens_act"),
+                            let raw_search_t = ctx.animate_bool_with_time(
+                                egui::Id::new("p_search_open"),
                                 self.search_open,
-                                0.16,
-                            ));
+                                anim_time(ANIM_MED),
+                            );
+                            let search_t = if self.search_open {
+                                ease_out_cubic(raw_search_t)
+                            } else {
+                                ease_in_out_cubic(raw_search_t)
+                            };
                             let fill = lerp_color(
                                 lerp_color(Color32::TRANSPARENT, BG_HOVER, hov_t),
                                 BG_SELECTED,
-                                act_t,
+                                search_t,
                             );
                             if fill.a() > 2 {
                                 ui.painter().rect_filled(btn_rect, CornerRadius::same(4), fill);
@@ -865,11 +873,12 @@ impl eframe::App for PortableApp {
                             let stroke_col = lerp_color(
                                 lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t),
                                 ACCENT_BLUE,
-                                act_t,
+                                search_t,
                             );
-                            let scale = 1.0 + 0.08 * act_t;
+                            let scale = 1.0 + 0.06 * search_t;
                             let c = Pos2::new(btn_rect.center().x - 1.5, btn_rect.center().y - 1.5);
-                            ui.painter().circle_stroke(c, 4.2 * scale, Stroke::new(1.5_f32, stroke_col));
+                            ui.painter()
+                                .circle_stroke(c, 4.2 * scale, Stroke::new(1.5_f32, stroke_col));
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(c.x + 3.0 * scale, c.y + 3.0 * scale),
@@ -887,77 +896,125 @@ impl eframe::App for PortableApp {
                                     self.store_cache_dirty = true;
                                 }
                             }
+
+                            if search_t > 0.004 {
+                                let target_w = 204.0_f32;
+                                let pill_w = (target_w * search_t).max(1.0);
+                                let pill_h = 22.0_f32;
+                                let (pill_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+                                let edit_id = egui::Id::new("p_inline_search_input");
+                                let has_focus = ctx.memory(|m| m.has_focus(edit_id));
+                                let focus_t = ctx.animate_bool_with_time(
+                                    egui::Id::new("p_search_foc"),
+                                    has_focus && self.search_open,
+                                    anim_time(ANIM_FAST),
+                                );
+                                let border_c = lerp_color(BORDER_CONTROL, ACCENT_BLUE, focus_t);
+                                let alpha_scale = search_t.clamp(0.0, 1.0);
+                                let bg_c = Color32::from_rgba_unmultiplied(
+                                    BG_INPUT.r(),
+                                    BG_INPUT.g(),
+                                    BG_INPUT.b(),
+                                    (255.0 * alpha_scale).round() as u8,
+                                );
+                                let stroke_c = Color32::from_rgba_unmultiplied(
+                                    border_c.r(),
+                                    border_c.g(),
+                                    border_c.b(),
+                                    (255.0 * alpha_scale).round() as u8,
+                                );
+                                ui.painter().rect(
+                                    pill_rect,
+                                    CornerRadius::same(4),
+                                    bg_c,
+                                    Stroke::new(1.0_f32, stroke_c),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                let has_text = !self.search.is_empty();
+                                let clear_reserve = if has_text { 20.0 } else { 4.0 };
+                                let fixed_inner = Rect::from_min_size(
+                                    Pos2::new(pill_rect.left() + 7.0, pill_rect.top()),
+                                    Vec2::new(target_w - 7.0 - clear_reserve, pill_h),
+                                );
+                                let mut child = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(fixed_inner)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                child.set_clip_rect(pill_rect.shrink(1.0));
+                                child.set_opacity(alpha_scale);
+                                let edit = egui::TextEdit::singleline(&mut self.search)
+                                    .id(edit_id)
+                                    .frame(false)
+                                    .hint_text("Search programs...")
+                                    .font(FontId::proportional(12.0))
+                                    .desired_width(fixed_inner.width())
+                                    .margin(Margin::symmetric(0, 3));
+                                let edit_resp = child.add(edit);
+                                if edit_resp.changed() {
+                                    self.cache_dirty = true;
+                                    self.store_cache_dirty = true;
+                                }
+                                if self.focus_search && self.search_open && search_t > 0.05 {
+                                    edit_resp.request_focus();
+                                    self.focus_search = false;
+                                } else if !self.search_open && edit_resp.has_focus() {
+                                    edit_resp.surrender_focus();
+                                }
+
+                                if has_text && pill_w > 36.0 {
+                                    let x_rect = Rect::from_center_size(
+                                        Pos2::new(pill_rect.right() - 11.0, pill_rect.center().y),
+                                        Vec2::splat(16.0),
+                                    );
+                                    if pill_rect.contains(x_rect.center()) {
+                                        let x_resp = ui
+                                            .interact(
+                                                x_rect,
+                                                egui::Id::new("p_search_clear_x"),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Clear");
+                                        let x_hov = ctx.animate_bool_with_time(
+                                            egui::Id::new("p_search_xhov"),
+                                            x_resp.hovered(),
+                                            anim_time(ANIM_FAST),
+                                        );
+                                        if x_hov > 0.01 {
+                                            ui.painter().circle_filled(
+                                                x_rect.center(),
+                                                7.0,
+                                                lerp_color(Color32::TRANSPARENT, BG_HOVER, x_hov),
+                                            );
+                                        }
+                                        let xc = lerp_color(TEXT_MUTED, TEXT_PRIMARY, x_hov);
+                                        let c = x_rect.center();
+                                        let r = 3.2;
+                                        ui.painter().line_segment(
+                                            [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+                                            Stroke::new(1.4_f32, xc),
+                                        );
+                                        ui.painter().line_segment(
+                                            [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+                                            Stroke::new(1.4_f32, xc),
+                                        );
+                                        if x_resp.clicked() {
+                                            self.search.clear();
+                                            self.cache_dirty = true;
+                                            self.store_cache_dirty = true;
+                                            self.focus_search = true;
+                                        }
+                                    }
+                                }
+                            }
                         });
                     }
                     });
                 });
             });
-
-        let search_t = ease_out_cubic(ctx.animate_bool_with_time(
-            egui::Id::new("p_search_open"),
-            self.search_open && self.report.is_none(),
-            0.22,
-        ));
-        if search_t > 0.0 && search_t < 1.0 {
-            ctx.request_repaint();
-        }
-        if search_t > 0.01 {
-            let panel_h = (40.0 * search_t).max(1.0);
-            let pad_v = (7.0 * search_t).round() as i8;
-            egui::TopBottomPanel::top("portable_search")
-                .exact_height(panel_h)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(BG_CHROME)
-                        .inner_margin(Margin::symmetric(10, pad_v)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_opacity(search_t);
-                    ui.set_clip_rect(ui.max_rect().expand2(Vec2::new(10.0, pad_v as f32)));
-                    let rect = ui.max_rect();
-                    ui.painter().hline(
-                        ctx.screen_rect().x_range(),
-                        rect.bottom() + pad_v as f32,
-                        Stroke::new(1.0_f32, BORDER_GRID),
-                    );
-                    if search_t > 0.08 {
-                        let slide_y = (1.0 - search_t) * -4.0;
-                        if slide_y.abs() > 0.1 {
-                            ui.add_space(slide_y);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.spacing_mut().interact_size.y = 26.0;
-                            ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
-                            let edit = egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("Search programs...")
-                                .min_size(Vec2::new(210.0, 26.0))
-                                .vertical_align(Align::Center)
-                                .margin(Margin::symmetric(8, 4));
-                            let resp = ui.add_sized([210.0, 26.0], edit);
-                            if resp.changed() {
-                                self.cache_dirty = true;
-                                self.store_cache_dirty = true;
-                            }
-                            if self.focus_search {
-                                resp.request_focus();
-                                self.focus_search = false;
-                            }
-                            if !self.search.is_empty()
-                                && ui
-                                    .add(toolbar_button("Clear").min_size(Vec2::new(58.0, 26.0)))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                            {
-                                self.search.clear();
-                                self.cache_dirty = true;
-                                self.store_cache_dirty = true;
-                            }
-                        });
-                    }
-                });
-        }
 
         egui::TopBottomPanel::bottom("portable_bottom")
             .show_separator_line(false)
@@ -1035,18 +1092,20 @@ impl eframe::App for PortableApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_GRID).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                let now = ctx.input(|i| i.time);
-                let elapsed = (now - self.last_view_change).clamp(0.0, ANIM_VIEW);
-                let view_t = (elapsed / ANIM_VIEW) as f32;
-                let eased = ease_out_cubic(view_t);
-                if view_t < 1.0 {
-                    ctx.request_repaint();
+                if !prefers_reduced_motion() {
+                    let now = ctx.input(|i| i.time);
+                    let elapsed = (now - self.last_view_change).clamp(0.0, ANIM_VIEW);
+                    let view_t = (elapsed / ANIM_VIEW) as f32;
+                    let eased = ease_out_cubic(view_t);
+                    if view_t < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    let slide_y = (1.0 - eased) * 5.0;
+                    if slide_y > 0.05 {
+                        ui.add_space(slide_y);
+                    }
+                    ui.set_opacity(0.25 + 0.75 * eased);
                 }
-                let slide_y = (1.0 - eased) * 5.0;
-                if slide_y > 0.05 {
-                    ui.add_space(slide_y);
-                }
-                ui.set_opacity(0.25 + 0.75 * eased);
 
                 if self.report.is_some() {
                     self.render_leftovers(ui);
@@ -1181,22 +1240,30 @@ impl PortableApp {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
-                    let bg = if is_sel {
-                        BG_SELECTED
-                    } else if resp.hovered() {
-                        BG_HOVER
-                    } else if rc.is_recent {
+                    let base_bg = if rc.is_recent {
                         BG_RECENT
                     } else if row_i % 2 == 1 {
                         BG_ROW_ALT
                     } else {
                         BG_GRID
                     };
+                    let hov_t = ui.ctx().animate_bool_with_time(
+                        ui.id().with(("pd_hov", &app.id)),
+                        resp.hovered() && !is_sel,
+                        anim_time(ANIM_FAST),
+                    );
+                    let sel_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+                        ui.id().with(("pd_sel", &app.id)),
+                        is_sel,
+                        anim_time(ANIM_FAST),
+                    ));
+                    let bg = lerp_color(lerp_color(base_bg, BG_HOVER, hov_t), BG_SELECTED, sel_t);
                     ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-                    if is_sel {
+                    if sel_t > 0.02 {
+                        let bar_h = (rect.height() - 4.0) * sel_t;
                         let bar = Rect::from_center_size(
                             Pos2::new(rect.left() + 1.5, rect.center().y),
-                            Vec2::new(2.5, rect.height() - 4.0),
+                            Vec2::new(2.5, bar_h),
                         );
                         ui.painter().rect_filled(bar, CornerRadius::same(1), ACCENT_BLUE);
                     }
@@ -1371,20 +1438,24 @@ impl PortableApp {
                     let is_sel = next_sel.as_deref() == Some(app.full_name.as_str());
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    let bg = if is_sel {
-                        BG_SELECTED
-                    } else if resp.hovered() {
-                        BG_HOVER
-                    } else if row_i % 2 == 1 {
-                        BG_ROW_ALT
-                    } else {
-                        BG_GRID
-                    };
+                    let base_bg = if row_i % 2 == 1 { BG_ROW_ALT } else { BG_GRID };
+                    let hov_t = ui.ctx().animate_bool_with_time(
+                        ui.id().with(("ps_hov", &app.full_name)),
+                        resp.hovered() && !is_sel,
+                        anim_time(ANIM_FAST),
+                    );
+                    let sel_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+                        ui.id().with(("ps_sel", &app.full_name)),
+                        is_sel,
+                        anim_time(ANIM_FAST),
+                    ));
+                    let bg = lerp_color(lerp_color(base_bg, BG_HOVER, hov_t), BG_SELECTED, sel_t);
                     ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-                    if is_sel {
+                    if sel_t > 0.02 {
+                        let bar_h = (rect.height() - 4.0) * sel_t;
                         let bar = Rect::from_center_size(
                             Pos2::new(rect.left() + 1.5, rect.center().y),
-                            Vec2::new(2.5, rect.height() - 4.0),
+                            Vec2::new(2.5, bar_h),
                         );
                         ui.painter().rect_filled(bar, CornerRadius::same(1), ACCENT_BLUE);
                     }
@@ -1616,64 +1687,90 @@ impl PortableApp {
 
     fn render_confirm_modal(&mut self, ctx: &egui::Context) {
         let is_open = self.confirm.is_some();
-        let scrim_t = ctx.animate_bool_with_time(egui::Id::new("p_modal_scrim"), is_open, ANIM_MED);
-        if !is_open {
+        let scrim_t = ctx.animate_bool_with_time(
+            egui::Id::new("p_modal_scrim"),
+            is_open,
+            anim_time(ANIM_SLOW),
+        );
+        if let Some(kind) = &self.confirm {
+            let snap = match kind {
+                ConfirmKind::UninstallDesktop(a) => (
+                    format!("Uninstall {}?", a.name),
+                    "Runs the built-in uninstaller and scans for leftover files and registry entries."
+                        .to_string(),
+                    "Uninstall",
+                    false,
+                ),
+                ConfirmKind::ForceDesktop(a) => (
+                    format!("Force remove {}?", a.name),
+                    "Skips the built-in uninstaller and scans directly for all leftover files and registry keys."
+                        .to_string(),
+                    "Scan Leftovers",
+                    true,
+                ),
+                ConfirmKind::RemoveEntry(a) => (
+                    format!("Remove registry entry for {}?", a.name),
+                    "Deletes only the Uninstall registration entry without removing files.".to_string(),
+                    "Remove Entry",
+                    true,
+                ),
+                ConfirmKind::UninstallStore(w) => (
+                    format!("Uninstall {}?", w.display_name),
+                    "Removes the Microsoft Store package and scans for leftover data.".to_string(),
+                    "Uninstall",
+                    false,
+                ),
+                ConfirmKind::DeleteLeftovers => (
+                    "Delete selected leftovers?".to_string(),
+                    if self.use_quarantine {
+                        "Selected files will be quarantined in unsnail_data\\backups and registry keys backed up."
+                            .to_string()
+                    } else {
+                        "Selected files and registry entries will be permanently removed.".to_string()
+                    },
+                    "Delete",
+                    true,
+                ),
+            };
+            self.closing_modal = Some(snap);
+        }
+        if scrim_t <= 0.005 {
+            if !is_open {
+                self.closing_modal = None;
+            }
             return;
         }
+        let Some((title, body, btn_label, is_danger)) = self.closing_modal.clone() else {
+            return;
+        };
+
+        let eased = if is_open {
+            ease_out_cubic(scrim_t)
+        } else {
+            ease_in_out_cubic(scrim_t)
+        };
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("p_scrim"))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
+            .interactable(is_open)
             .show(ctx, |ui| {
-                let (_, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let (_, _) = ui.allocate_exact_size(
+                    screen.size(),
+                    if is_open { Sense::click() } else { Sense::hover() },
+                );
                 ui.painter().rect_filled(
                     screen,
                     CornerRadius::ZERO,
-                    Color32::from_black_alpha((150.0 * scrim_t) as u8),
+                    Color32::from_black_alpha((150.0 * eased) as u8),
                 );
             });
 
-        let (title, body, btn_label, is_danger) = match self.confirm.as_ref().unwrap() {
-            ConfirmKind::UninstallDesktop(a) => (
-                format!("Uninstall {}?", a.name),
-                "Runs the built-in uninstaller and scans for leftover files and registry entries."
-                    .to_string(),
-                "Uninstall",
-                false,
-            ),
-            ConfirmKind::ForceDesktop(a) => (
-                format!("Force remove {}?", a.name),
-                "Skips the built-in uninstaller and scans directly for all leftover files and registry keys."
-                    .to_string(),
-                "Scan Leftovers",
-                true,
-            ),
-            ConfirmKind::RemoveEntry(a) => (
-                format!("Remove registry entry for {}?", a.name),
-                "Deletes only the Uninstall registration entry without removing files.".to_string(),
-                "Remove Entry",
-                true,
-            ),
-            ConfirmKind::UninstallStore(w) => (
-                format!("Uninstall {}?", w.display_name),
-                "Removes the Microsoft Store package and scans for leftover data.".to_string(),
-                "Uninstall",
-                false,
-            ),
-            ConfirmKind::DeleteLeftovers => (
-                "Delete selected leftovers?".to_string(),
-                if self.use_quarantine {
-                    "Selected files will be quarantined in unsnail_data\\backups and registry keys backed up."
-                        .to_string()
-                } else {
-                    "Selected files and registry entries will be permanently removed.".to_string()
-                },
-                "Delete",
-                true,
-            ),
+        let offset_y = if prefers_reduced_motion() {
+            0.0
+        } else {
+            (1.0 - eased) * 10.0
         };
-
-        let offset_y = (1.0 - ease_out_cubic(scrim_t)) * 10.0;
         let mut cancel = false;
         let mut proceed = false;
 
@@ -1681,10 +1778,11 @@ impl PortableApp {
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
+            .interactable(is_open)
             .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, offset_y))
             .fixed_size(Vec2::new(400.0, 145.0))
             .show(ctx, |ui| {
-                ui.set_opacity(ease_out_cubic(scrim_t));
+                ui.set_opacity(eased);
                 ui.add_space(6.0);
                 ui.label(RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
                 ui.add_space(6.0);
@@ -1696,11 +1794,15 @@ impl PortableApp {
                     } else {
                         primary_button(btn_label)
                     };
-                    if ui.add(b).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    if ui
+                        .add_enabled(is_open, b)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         proceed = true;
                     }
                     if ui
-                        .add(toolbar_button("Cancel"))
+                        .add_enabled(is_open, toolbar_button("Cancel"))
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {

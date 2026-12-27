@@ -21,15 +21,47 @@ use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumThreadWindows, GetWindowLongPtrW, IsWindowVisible,
-    MessageBoxW, SetWindowLongPtrW, GWLP_WNDPROC, GWL_STYLE, MB_ICONERROR, MB_OK, SWP_NOSIZE,
-    SW_SHOWNORMAL, WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_PAINT, WM_SIZE,
-    WM_SIZING, WM_WINDOWPOSCHANGED, WNDPROC, WS_CAPTION,
+    MessageBoxW, SetWindowLongPtrW, SystemParametersInfoW, GWLP_WNDPROC, GWL_STYLE, MB_ICONERROR,
+    MB_OK, SWP_NOSIZE, SW_SHOWNORMAL, WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE,
+    WM_PAINT, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_WINDOWPOSCHANGED, WNDPROC, WS_CAPTION,
 };
 
 static DRAG_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static IN_DRAG_MOVE: AtomicBool = AtomicBool::new(false);
 static DRAG_RESIZED: AtomicBool = AtomicBool::new(false);
+static REDUCED_MOTION_INIT: AtomicBool = AtomicBool::new(false);
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+fn refresh_os_reduced_motion() {
+    unsafe {
+        let mut client_anim: BOOL = 1;
+        let ok = SystemParametersInfoW(
+            0x1042,
+            0,
+            &mut client_anim as *mut BOOL as *mut std::ffi::c_void,
+            0,
+        );
+        let reduced = ok != 0 && client_anim == 0;
+        REDUCED_MOTION.store(reduced, Ordering::Relaxed);
+        REDUCED_MOTION_INIT.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn prefers_reduced_motion() -> bool {
+    if !REDUCED_MOTION_INIT.load(Ordering::Relaxed) {
+        refresh_os_reduced_motion();
+    }
+    REDUCED_MOTION.load(Ordering::Relaxed)
+}
+
+pub fn anim_time(base: f32) -> f32 {
+    if prefers_reduced_motion() {
+        0.0
+    } else {
+        base
+    }
+}
 
 pub fn ensure_smooth_drag_hook() {
     if DRAG_HOOK_INSTALLED.load(Ordering::Relaxed) {
@@ -48,6 +80,7 @@ pub fn ensure_smooth_drag_hook() {
         if DRAG_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
             return;
         }
+        refresh_os_reduced_motion();
         let dark: BOOL = 1;
         let _ = DwmSetWindowAttribute(
             target,
@@ -137,6 +170,10 @@ unsafe extern "system" fn smooth_drag_wndproc(
                 ValidateRect(hwnd, std::ptr::null());
                 return 0;
             }
+            call_orig(msg, wparam, lparam)
+        }
+        WM_SETTINGCHANGE => {
+            refresh_os_reduced_motion();
             call_orig(msg, wparam, lparam)
         }
         _ => call_orig(msg, wparam, lparam),
@@ -303,9 +340,10 @@ pub const ACCENT_DANGER_BORDER: Color32 = Color32::from_rgb(212, 62, 54);
 pub const ACCENT_SUCCESS: Color32 = Color32::from_rgb(76, 175, 80);
 pub const ACCENT_WARNING: Color32 = Color32::from_rgb(210, 153, 34);
 
-pub const ANIM_FAST: f32 = 0.12;
+pub const ANIM_FAST: f32 = 0.10;
 pub const ANIM_MED: f32 = 0.18;
-pub const ANIM_VIEW: f64 = 0.16;
+pub const ANIM_SLOW: f32 = 0.24;
+pub const ANIM_VIEW: f64 = 0.18;
 
 pub const LOGO_BYTES: &[u8] = include_bytes!("asset/logo.png");
 
@@ -365,7 +403,7 @@ pub fn apply_enterprise_dark_theme(ctx: &egui::Context) {
     ]
     .into();
 
-    style.animation_time = 0.14;
+    style.animation_time = anim_time(0.14);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 5.0);
     style.spacing.window_margin = Margin::same(16);
@@ -487,6 +525,16 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - inv * inv * inv
 }
 
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    if c < 0.5 {
+        4.0 * c * c * c
+    } else {
+        let f = -2.0 * c + 2.0;
+        1.0 - (f * f * f) * 0.5
+    }
+}
+
 pub fn segmented_control<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash,
@@ -514,7 +562,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
     let anim_idx = ui.ctx().animate_value_with_time(
         ui.id().with(("seg_idx", &id_salt)),
         active_idx,
-        ANIM_MED,
+        anim_time(ANIM_MED),
     );
 
     let pad = 2.0_f32;
@@ -565,12 +613,12 @@ pub fn fluent_toggle(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, on: &mut 
     let on_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
         ui.id().with(("toggle_on", &id_salt)),
         *on,
-        ANIM_FAST,
+        anim_time(ANIM_FAST),
     ));
     let hov_t = ui.ctx().animate_bool_with_time(
         ui.id().with(("toggle_hov", &id_salt)),
         resp.hovered(),
-        ANIM_FAST,
+        anim_time(ANIM_FAST),
     );
 
     let off_fill = lerp_color(BG_INPUT, BG_CONTROL, hov_t);
@@ -618,12 +666,12 @@ pub fn fluent_checkbox(
             let on_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
                 ui.id().with(("fchk_on", &id_salt)),
                 *checked,
-                ANIM_FAST,
+                anim_time(ANIM_FAST),
             ));
             let hov_t = ui.ctx().animate_bool_with_time(
                 ui.id().with(("fchk_hov", &id_salt)),
                 r.hovered(),
-                ANIM_FAST,
+                anim_time(ANIM_FAST),
             );
             let fill = lerp_color(
                 lerp_color(BG_INPUT, BG_CONTROL, hov_t),
@@ -682,7 +730,7 @@ pub fn setting_toggle_row(
     let hov_t = ui.ctx().animate_bool_with_time(
         ui.id().with(("srow_h", &id_salt)),
         resp.hovered(),
-        ANIM_FAST,
+        anim_time(ANIM_FAST),
     );
     let bg = lerp_color(BG_CHROME, Color32::from_rgb(38, 38, 42), hov_t);
     ui.painter().rect_filled(rect, CornerRadius::same(4), bg);

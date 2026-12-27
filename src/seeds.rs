@@ -9,6 +9,7 @@ pub struct AppSeeds {
     pub install_location: Option<PathBuf>,
     pub registry_key_path: String,
     pub packed_product_guid: Option<String>,
+    pub publisher_clean: Option<String>,
     pub exact_paths: Vec<String>,
     pub high_tokens: Vec<String>,
     pub medium_tokens: Vec<String>,
@@ -96,11 +97,14 @@ pub fn build_app_seeds(app: &InstalledApp) -> AppSeeds {
     }
 
     let clean_pub = clean_publisher(&app.publisher);
-    if !clean_pub.is_empty() && !is_major_platform_vendor(&clean_pub) {
+    let publisher_clean = if !clean_pub.is_empty() && !is_major_platform_vendor(&clean_pub) {
         add_token(&mut medium_tokens, &clean_pub, 4);
         let pub_compact: String = clean_pub.chars().filter(|c| c.is_alphanumeric()).collect();
         add_token(&mut medium_tokens, &pub_compact, 5);
-    }
+        Some(clean_pub)
+    } else {
+        None
+    };
 
     for cmd in [&app.display_icon, &app.uninstall_string, &app.quiet_uninstall_string] {
         if let Some(exe) = extract_executable_path(cmd) {
@@ -129,6 +133,7 @@ pub fn build_app_seeds(app: &InstalledApp) -> AppSeeds {
         install_location,
         registry_key_path: app.registry_key_path.clone(),
         packed_product_guid,
+        publisher_clean,
         exact_paths: exact_paths.into_iter().collect(),
         high_tokens: high_tokens.into_iter().collect(),
         medium_tokens: medium_tokens.into_iter().collect(),
@@ -188,6 +193,7 @@ pub fn build_custom_seeds(raw_name: &str, raw_folder: &str) -> AppSeeds {
         install_location,
         registry_key_path: String::new(),
         packed_product_guid: None,
+        publisher_clean: None,
         exact_paths: exact_paths.into_iter().collect(),
         high_tokens: high_tokens.into_iter().collect(),
         medium_tokens: medium_tokens.into_iter().collect(),
@@ -199,22 +205,61 @@ pub fn build_custom_seeds(raw_name: &str, raw_folder: &str) -> AppSeeds {
 pub fn build_windows_app_seeds(app: &WindowsStoreApp) -> AppSeeds {
     let mut exact_paths = HashSet::new();
     let mut high_tokens = HashSet::new();
+    let mut medium_tokens = HashSet::new();
+    let mut exe_names = HashSet::new();
+    let mut inno_paths = HashSet::new();
 
     add_token(&mut high_tokens, &app.family_name, 4);
+    add_token(&mut high_tokens, &app.full_name, 4);
     add_token(&mut high_tokens, &app.display_name, 4);
+    let compact_disp: String = app.display_name.chars().filter(|c| c.is_alphanumeric()).collect();
+    add_token(&mut high_tokens, &compact_disp, 5);
+
+    if let Some((pkg_prefix, _)) = app.family_name.rsplit_once('_') {
+        add_token(&mut high_tokens, pkg_prefix, 5);
+        for seg in pkg_prefix.split('.') {
+            if !is_major_platform_vendor(seg) {
+                add_token(&mut high_tokens, seg, 5);
+            }
+        }
+    }
 
     if let Ok(local_app) = env::var("LOCALAPPDATA") {
-        let pkg_data = PathBuf::from(local_app).join("Packages").join(&app.family_name);
+        let pkg_data = PathBuf::from(&local_app).join("Packages").join(&app.family_name);
         if pkg_data.exists() {
             exact_paths.insert(pkg_data.to_string_lossy().to_lowercase());
         }
     }
+    if let Ok(prog_data) = env::var("PROGRAMDATA") {
+        let sys_pkg = PathBuf::from(prog_data).join("Packages").join(&app.family_name);
+        if sys_pkg.exists() {
+            exact_paths.insert(sys_pkg.to_string_lossy().to_lowercase());
+        }
+    }
 
     let install_location = if !app.install_folder.trim().is_empty() {
-        Some(PathBuf::from(app.install_folder.trim()))
+        let pb = PathBuf::from(app.install_folder.trim().trim_end_matches('\\'));
+        let lower = pb.to_string_lossy().to_lowercase();
+        if !is_unsafe_seed_path(&lower) {
+            exact_paths.insert(lower);
+        }
+        if pb.is_dir() {
+            inspect_install_directory(
+                &pb,
+                &mut exe_names,
+                &mut high_tokens,
+                &mut medium_tokens,
+                &mut inno_paths,
+            );
+        }
+        Some(pb)
     } else {
         None
     };
+
+    for ht in &high_tokens {
+        medium_tokens.remove(ht);
+    }
 
     AppSeeds {
         install_location,
@@ -223,11 +268,12 @@ pub fn build_windows_app_seeds(app: &WindowsStoreApp) -> AppSeeds {
             app.full_name
         ),
         packed_product_guid: None,
+        publisher_clean: None,
         exact_paths: exact_paths.into_iter().collect(),
         high_tokens: high_tokens.into_iter().collect(),
-        medium_tokens: Vec::new(),
-        exe_names: Vec::new(),
-        inno_paths: Vec::new(),
+        medium_tokens: medium_tokens.into_iter().collect(),
+        exe_names: exe_names.into_iter().collect(),
+        inno_paths: inno_paths.into_iter().collect(),
     }
 }
 
@@ -267,24 +313,32 @@ fn inspect_install_directory(
     medium_tokens: &mut HashSet<String>,
     inno_paths: &mut HashSet<String>,
 ) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let mut inspected_exes = 0usize;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+    let mut inspected_pe = 0usize;
+    for entry in walkdir::WalkDir::new(dir)
+        .max_depth(2)
+        .follow_links(false)
+        .into_iter()
+        .flatten()
+        .take(400)
+    {
+        if !entry.file_type().is_file() {
             continue;
         }
+        let path = entry.path();
         let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
         let fl = fname.to_lowercase();
 
-        if fl.starts_with("unins") && fl.ends_with(".dat") {
-            extract_inno_setup_paths(&path, inno_paths);
+        if (fl.starts_with("unins") && fl.ends_with(".dat"))
+            || matches!(
+                fl.as_str(),
+                "install.log" | "uninstall.log" | "setup.ilg" | "install_manifest.txt"
+            )
+        {
+            extract_installer_log_paths(path, inno_paths);
         } else if fl == "package.json" {
-            if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(raw) = fs::read_to_string(path) {
                 if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
                     if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
                         add_token(high_tokens, name, 4);
@@ -294,19 +348,40 @@ fn inspect_install_directory(
                     }
                 }
             }
+        } else if fl == "appxmanifest.xml" {
+            if let Ok(raw) = fs::read_to_string(path) {
+                for seg in raw.split('"') {
+                    let sl = seg.trim().to_lowercase();
+                    if sl.ends_with(".exe") {
+                        let base = sl.rsplit('\\').next().unwrap_or(&sl);
+                        if !is_generic_exe(base) {
+                            exe_names.insert(base.to_string());
+                        }
+                    }
+                }
+            }
         } else if fl.ends_with(".exe") && !is_generic_exe(&fl) {
             exe_names.insert(fl.clone());
             let stem = fl.trim_end_matches(".exe");
             add_token(medium_tokens, stem, 5);
-            if inspected_exes < 6 {
-                inspected_exes += 1;
-                extract_pe_version_tokens(&path, high_tokens, medium_tokens);
+            if inspected_pe < 6 {
+                inspected_pe += 1;
+                extract_pe_version_tokens(path, high_tokens, medium_tokens);
+            }
+        } else if fl.ends_with(".dll") && inspected_pe < 8 {
+            let stem = fl.trim_end_matches(".dll");
+            if stem.len() >= 6
+                && (stem.contains("shell") || stem.contains("ext") || stem.contains("hook") || stem.contains("ctx"))
+            {
+                add_token(medium_tokens, stem, 6);
+                inspected_pe += 1;
+                extract_pe_version_tokens(path, high_tokens, medium_tokens);
             }
         }
     }
 }
 
-fn extract_inno_setup_paths(dat_path: &Path, out: &mut HashSet<String>) {
+fn extract_installer_log_paths(dat_path: &Path, out: &mut HashSet<String>) {
     let Ok(bytes) = fs::read(dat_path) else {
         return;
     };
@@ -318,7 +393,7 @@ fn extract_inno_setup_paths(dat_path: &Path, out: &mut HashSet<String>) {
         if (0x20..=0x7E).contains(&b) {
             cur.push(b);
         } else {
-            if cur.len() >= 8 {
+            if cur.len() >= 6 {
                 if let Ok(s) = std::str::from_utf8(&cur) {
                     collect_path_candidate(s, out);
                 }
@@ -326,9 +401,33 @@ fn extract_inno_setup_paths(dat_path: &Path, out: &mut HashSet<String>) {
             cur.clear();
         }
     }
-    if cur.len() >= 8 {
+    if cur.len() >= 6 {
         if let Ok(s) = std::str::from_utf8(&cur) {
             collect_path_candidate(s, out);
+        }
+    }
+
+    for offset in [0usize, 1usize] {
+        let mut u16_cur = Vec::new();
+        let mut i = offset;
+        while i + 1 < bytes.len() {
+            let u = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+            if (0x20..=0x7E).contains(&u) || (u >= 0xA0 && u < 0xD800) {
+                u16_cur.push(u);
+            } else {
+                if u16_cur.len() >= 6 {
+                    if let Ok(s) = String::from_utf16(&u16_cur) {
+                        collect_path_candidate(&s, out);
+                    }
+                }
+                u16_cur.clear();
+            }
+            i += 2;
+        }
+        if u16_cur.len() >= 6 {
+            if let Ok(s) = String::from_utf16(&u16_cur) {
+                collect_path_candidate(&s, out);
+            }
         }
     }
 }

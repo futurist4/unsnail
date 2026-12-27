@@ -29,7 +29,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    KEY_WRITE,
 };
 use winreg::RegKey;
 
@@ -307,6 +308,7 @@ fn find_locking_processes(path: &Path) -> Vec<String> {
 fn delete_registry_item(item: &RegistryLeftover) -> Result<(), String> {
     let hkey = match item.hive.as_str() {
         "HKCU" => HKEY_CURRENT_USER,
+        "HKU" => HKEY_USERS,
         _ => HKEY_LOCAL_MACHINE,
     };
     let wow = if item.wow64_32 {
@@ -338,10 +340,12 @@ fn write_registry_backup(path: &Path, items: &[&RegistryLeftover]) -> Result<(),
     for item in items {
         let full_hive = match item.hive.as_str() {
             "HKCU" => "HKEY_CURRENT_USER",
+            "HKU" => "HKEY_USERS",
             _ => "HKEY_LOCAL_MACHINE",
         };
         let hkey = match item.hive.as_str() {
             "HKCU" => HKEY_CURRENT_USER,
+            "HKU" => HKEY_USERS,
             _ => HKEY_LOCAL_MACHINE,
         };
         let wow = if item.wow64_32 {
@@ -402,12 +406,7 @@ pub fn remove_uninstall_entry(app: &crate::apps::InstalledApp) -> Result<PathBuf
         .take(40)
         .collect();
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
-    let backup_dir = env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::temp_dir())
-        .join("unsnail")
-        .join("backups")
-        .join(format!("{stamp}_entry_{safe_name}"));
+    let backup_dir = backups_root_dir().join(format!("{stamp}_entry_{safe_name}"));
     let _ = fs::create_dir_all(&backup_dir);
     let reg_backup = backup_dir.join("registry_backup.reg");
     let _ = write_registry_backup(&reg_backup, &[&item]);

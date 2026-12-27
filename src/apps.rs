@@ -55,7 +55,7 @@ pub fn enumerate_installed_apps() -> Vec<InstalledApp> {
     ];
 
     let dir_index = InstallDirIndex::scan();
-    let mut by_key: HashMap<String, (i32, InstalledApp)> = HashMap::new();
+    let mut by_key: HashMap<String, (i32, InstalledApp)> = HashMap::with_capacity(256);
 
     for (hkey, hive_name, subkey_path, flags) in sources {
         let root = RegKey::predef(hkey);
@@ -482,33 +482,64 @@ struct InstallDirIndex {
 
 impl InstallDirIndex {
     fn scan() -> Self {
-        let mut by_norm = HashMap::new();
+        let mut by_norm = HashMap::with_capacity(256);
         let mut roots = Vec::new();
-        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA", "ProgramData"] {
             if let Ok(v) = env::var(var) {
                 let p = PathBuf::from(v);
                 if p.is_dir() {
-                    roots.push(p.clone());
+                    roots.push((p.clone(), var != "LOCALAPPDATA" && var != "ProgramData"));
                     if var == "LOCALAPPDATA" {
                         let progs = p.join("Programs");
                         if progs.is_dir() {
-                            roots.push(progs);
+                            roots.push((progs, true));
                         }
                     }
                 }
             }
         }
-        for root in roots {
-            if let Ok(entries) = std::fs::read_dir(&root) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if !p.is_dir() || is_generic_system_dir(&p) {
-                        continue;
-                    }
-                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                        let nf = normalize_token(fname);
-                        if nf.len() >= 3 {
-                            by_norm.entry(nf).or_insert(p);
+        for (root, scan_vendor_children) in roots {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() || is_generic_system_dir(&p) {
+                    continue;
+                }
+                let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let nf = normalize_token(fname);
+                if nf.len() >= 3 {
+                    by_norm.entry(nf.clone()).or_insert_with(|| p.clone());
+                }
+                if scan_vendor_children
+                    && !matches!(
+                        nf.as_str(),
+                        "windowsapps"
+                            | "commonfiles"
+                            | "internetexplorer"
+                            | "windowsnt"
+                            | "windowspowershell"
+                            | "windowsdefender"
+                            | "msbuild"
+                            | "referenceassemblies"
+                            | "dotnet"
+                    )
+                {
+                    if let Ok(children) = std::fs::read_dir(&p) {
+                        for child in children.flatten().take(24) {
+                            let cp = child.path();
+                            if !cp.is_dir() {
+                                continue;
+                            }
+                            if let Some(cname) = cp.file_name().and_then(|n| n.to_str()) {
+                                let nc = normalize_token(cname);
+                                if nc.len() >= 4 {
+                                    by_norm.entry(nc).or_insert(cp);
+                                }
+                            }
                         }
                     }
                 }
@@ -544,21 +575,37 @@ pub struct AppDataIndex {
 
 impl AppDataIndex {
     pub fn scan() -> Self {
-        let mut by_norm: HashMap<String, Vec<PathBuf>> = HashMap::new();
+        let mut by_norm: HashMap<String, Vec<PathBuf>> = HashMap::with_capacity(256);
+        let mut roots = Vec::new();
         for var in ["LOCALAPPDATA", "APPDATA", "ProgramData"] {
             if let Ok(root_str) = env::var(var) {
-                let root = PathBuf::from(root_str);
-                if let Ok(entries) = std::fs::read_dir(&root) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        if !p.is_dir() || is_generic_system_dir(&p) {
-                            continue;
-                        }
-                        if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
-                            let nf = normalize_token(fname);
-                            if nf.len() >= 4 {
-                                by_norm.entry(nf).or_default().push(p);
-                            }
+                let p = PathBuf::from(root_str);
+                if var == "LOCALAPPDATA" {
+                    let pkgs = p.join("Packages");
+                    if pkgs.is_dir() {
+                        roots.push(pkgs);
+                    }
+                }
+                roots.push(p);
+            }
+        }
+        if let Ok(profile) = env::var("USERPROFILE") {
+            let locallow = PathBuf::from(profile).join("AppData\\LocalLow");
+            if locallow.is_dir() {
+                roots.push(locallow);
+            }
+        }
+        for root in roots {
+            if let Ok(entries) = std::fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_dir() || is_generic_system_dir(&p) {
+                        continue;
+                    }
+                    if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+                        let nf = normalize_token(fname);
+                        if nf.len() >= 4 {
+                            by_norm.entry(nf).or_default().push(p);
                         }
                     }
                 }

@@ -35,12 +35,13 @@ use std::sync::Arc;
 use std::thread;
 use tray::TrayHandle;
 use theme::{
-    apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_out_cubic,
-    ensure_smooth_drag_hook, fluent_checkbox, group_frame, http_get_https, lerp_color,
-    load_logo_texture, load_window_icon, open_external_url, primary_button, segmented_control,
-    setting_toggle_row, show_fatal_error, toolbar_button, ACCENT_BLUE, ACCENT_SUCCESS,
-    ACCENT_WARNING, ANIM_FAST, ANIM_MED, ANIM_VIEW, BG_CHROME, BG_GRID, BG_HEADER, BG_HOVER,
-    BG_ROW_ALT, BG_SELECTED, BORDER_CONTROL, BORDER_GRID, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_time, apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_in_out_cubic,
+    ease_out_cubic, ensure_smooth_drag_hook, fluent_checkbox, group_frame, http_get_https,
+    lerp_color, load_logo_texture, load_window_icon, open_external_url, prefers_reduced_motion,
+    primary_button, segmented_control, setting_toggle_row, show_fatal_error, toolbar_button,
+    ACCENT_BLUE, ACCENT_SUCCESS, ACCENT_WARNING, ANIM_FAST, ANIM_MED, ANIM_SLOW, ANIM_VIEW,
+    BG_CHROME, BG_GRID, BG_HEADER, BG_HOVER, BG_ROW_ALT, BG_SELECTED, BORDER_CONTROL, BORDER_GRID,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 enum WorkerMsg {
@@ -104,6 +105,7 @@ enum ConfidenceFilter {
     HighAndMedium,
 }
 
+#[derive(Clone)]
 enum ConfirmAction {
     Uninstall(InstalledApp),
     UninstallWindowsApp(WindowsStoreApp),
@@ -175,6 +177,7 @@ struct RevoApp {
     report: Option<ScanReport>,
     last_cleanup: Option<CleanupResult>,
     confirm_action: Option<ConfirmAction>,
+    closing_confirm: Option<ConfirmAction>,
     focus_search_requested: bool,
     minimize_to_tray: bool,
     force_quit: Arc<AtomicBool>,
@@ -239,6 +242,7 @@ impl RevoApp {
             report: None,
             last_cleanup: None,
             confirm_action: None,
+            closing_confirm: None,
             focus_search_requested: false,
             minimize_to_tray: true,
             force_quit,
@@ -895,10 +899,15 @@ impl eframe::App for RevoApp {
         let inspector_t = ctx.animate_bool_with_time(
             egui::Id::new("inspector_drawer_anim"),
             inspector_open,
-            0.16,
+            anim_time(ANIM_MED),
         );
         if inspector_t > 0.02 {
-            let drawer_w = (300.0 * ease_out_cubic(inspector_t)).max(1.0);
+            let eased_insp = if inspector_open {
+                ease_out_cubic(inspector_t)
+            } else {
+                ease_in_out_cubic(inspector_t)
+            };
+            let drawer_w = (300.0 * eased_insp).max(1.0);
             egui::SidePanel::right("details_inspector")
                 .exact_width(drawer_w)
                 .resizable(false)
@@ -909,18 +918,23 @@ impl eframe::App for RevoApp {
                         .inner_margin(Margin::same(12)),
                 )
                 .show(ctx, |ui| {
-                    if inspector_t > 0.35 {
+                    ui.set_opacity(eased_insp);
+                    if inspector_t > 0.25 {
                         self.render_inspector(ui);
                     }
                 });
         }
 
-        let now = ctx.input(|i| i.time);
-        let view_t = ((now - self.last_module_change) / ANIM_VIEW).clamp(0.0, 1.0) as f32;
-        if view_t < 1.0 {
-            ctx.request_repaint();
-        }
-        let eased_view = ease_out_cubic(view_t);
+        let eased_view = if prefers_reduced_motion() {
+            1.0
+        } else {
+            let now = ctx.input(|i| i.time);
+            let view_t = ((now - self.last_module_change) / ANIM_VIEW).clamp(0.0, 1.0) as f32;
+            if view_t < 1.0 {
+                ctx.request_repaint();
+            }
+            ease_out_cubic(view_t)
+        };
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_GRID).inner_margin(Margin::ZERO))
@@ -1017,12 +1031,12 @@ impl RevoApp {
                 let anim_x = ui.ctx().animate_value_with_time(
                     egui::Id::new("ribbon_ind_x"),
                     target_rect.left() + 4.0,
-                    ANIM_MED,
+                    anim_time(ANIM_MED),
                 );
                 let anim_w = ui.ctx().animate_value_with_time(
                     egui::Id::new("ribbon_ind_w"),
                     (target_rect.width() - 8.0).max(8.0),
-                    ANIM_MED,
+                    anim_time(ANIM_MED),
                 );
                 let underline = Rect::from_min_size(
                     Pos2::new(anim_x, target_rect.bottom() - 2.0),
@@ -1396,14 +1410,14 @@ impl RevoApp {
 
                             let base_bg = if idx % 2 == 1 { BG_ROW_ALT } else { BG_GRID };
                             let hover_t = ui.ctx().animate_bool_with_time(
-                                ui.id().with(("row_hover", idx)),
+                                ui.id().with(("row_hover", &app.id)),
                                 resp.hovered() && !is_sel,
-                                ANIM_FAST,
+                                anim_time(ANIM_FAST),
                             );
                             let sel_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
-                                ui.id().with(("row_sel", idx)),
+                                ui.id().with(("row_sel", &app.id)),
                                 is_sel,
-                                ANIM_FAST,
+                                anim_time(ANIM_FAST),
                             ));
                             let bg = lerp_color(lerp_color(base_bg, BG_HOVER, hover_t), BG_SELECTED, sel_t);
                             ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
@@ -1557,10 +1571,7 @@ impl RevoApp {
                                 if !app.url_info_about.is_empty()
                                     && ui.button("Program Website").clicked()
                                 {
-                                    let _ = Command::new("cmd")
-                                        .args(["/C", "start", "", &app.url_info_about])
-                                        .creation_flags(0x08000000)
-                                        .spawn();
+                                    open_external_url(&app.url_info_about);
                                     ui.close_menu();
                                 }
                                 if ui.button("Remove Entry").clicked() && self.busy_label.is_none() {
@@ -1642,12 +1653,12 @@ impl RevoApp {
                                             let hover_t = ui.ctx().animate_bool_with_time(
                                                 ui.id().with(("tile_h", &app.id)),
                                                 resp.hovered() && !pressed,
-                                                ANIM_FAST,
+                                                anim_time(ANIM_FAST),
                                             );
                                             let sel_t = ui.ctx().animate_bool_with_time(
                                                 ui.id().with(("tile_s", &app.id)),
                                                 is_sel,
-                                                ANIM_FAST,
+                                                anim_time(ANIM_FAST),
                                             );
                                             let lift_y = -1.5 * ease_out_cubic(hover_t);
                                             let rect = slot_rect.translate(Vec2::new(0.0, lift_y));
@@ -2789,10 +2800,7 @@ impl RevoApp {
                                             self.start_self_update(ver, asset);
                                         }
                                         if let Some(u) = open_rel {
-                                            let _ = Command::new("cmd")
-                                                .args(["/C", "start", "", &u])
-                                                .creation_flags(0x08000000)
-                                                .spawn();
+                                            open_external_url(&u);
                                         }
                                     });
                                 },
@@ -2804,19 +2812,37 @@ impl RevoApp {
 
     fn render_confirm_modal(&mut self, ctx: &egui::Context) {
         let modal_open = self.confirm_action.is_some();
-        let scrim_t = ctx.animate_bool_with_time(egui::Id::new("modal_scrim_anim"), modal_open, 0.12);
-        if scrim_t > 0.01 {
-            let screen = ctx.screen_rect();
-            let alpha = (115.0 * scrim_t).round() as u8;
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new("modal_scrim_layer"),
-            ))
-            .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+        if let Some(act) = &self.confirm_action {
+            self.closing_confirm = Some(act.clone());
         }
-        if !modal_open {
+        let scrim_t = ctx.animate_bool_with_time(
+            egui::Id::new("modal_scrim_anim"),
+            modal_open,
+            anim_time(ANIM_SLOW),
+        );
+        if scrim_t <= 0.005 {
+            if !modal_open {
+                self.closing_confirm = None;
+            }
             return;
         }
+        let eased = if modal_open {
+            ease_out_cubic(scrim_t)
+        } else {
+            ease_in_out_cubic(scrim_t)
+        };
+        let screen = ctx.screen_rect();
+        let alpha = (125.0 * eased).round() as u8;
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("modal_scrim_layer"),
+        ))
+        .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+
+        let active_modal = self.confirm_action.clone().or_else(|| self.closing_confirm.clone());
+        let Some(shown_action) = active_modal else {
+            return;
+        };
 
         let mut close_modal = false;
         let mut execute_uninstall: Option<InstalledApp> = None;
@@ -2826,17 +2852,22 @@ impl RevoApp {
         let mut execute_delete_leftovers = false;
         let mut execute_delete_backup: Option<(PathBuf, String)> = None;
 
-        let modal_offset_y = (1.0 - ease_out_cubic(scrim_t)) * 10.0;
+        let modal_offset_y = if prefers_reduced_motion() {
+            0.0
+        } else {
+            (1.0 - eased) * 10.0
+        };
         egui::Window::new("Confirm")
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
+            .interactable(modal_open)
             .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, modal_offset_y))
             .fixed_size(Vec2::new(430.0, 185.0))
             .show(ctx, |ui| {
-                ui.set_opacity(ease_out_cubic(scrim_t));
-                match &self.confirm_action {
-                Some(ConfirmAction::Uninstall(app)) => {
+                ui.set_opacity(eased);
+                match &shown_action {
+                ConfirmAction::Uninstall(app) => {
                     ui.label(RichText::new(format!("Uninstall {}?", app.name)).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2864,7 +2895,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::UninstallWindowsApp(wa)) => {
+                ConfirmAction::UninstallWindowsApp(wa) => {
                     ui.label(RichText::new(format!("Remove {}?", wa.display_name)).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2882,7 +2913,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::ForcedUninstallPrompt) => {
+                ConfirmAction::ForcedUninstallPrompt => {
                     ui.label(RichText::new("Forced Uninstall").size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2915,7 +2946,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::RemoveEntry(app)) => {
+                ConfirmAction::RemoveEntry(app) => {
                     ui.label(RichText::new(format!("Remove entry for {}?", app.name)).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2933,7 +2964,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::DeleteLeftovers) => {
+                ConfirmAction::DeleteLeftovers => {
                     let (files_n, reg_n) = self
                         .report
                         .as_ref()
@@ -2972,7 +3003,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::DeleteBackup(path, name)) => {
+                ConfirmAction::DeleteBackup(path, name) => {
                     ui.label(RichText::new(format!("Delete backup {name}?")).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2990,7 +3021,6 @@ impl RevoApp {
                         }
                     });
                 }
-                None => {}
             }
             });
 
@@ -3047,7 +3077,7 @@ fn ribbon_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
         let hover_t = ui.ctx().animate_bool_with_time(
             ui.id().with(("tab_hover", label)),
             resp.hovered(),
-            ANIM_FAST,
+            anim_time(ANIM_FAST),
         );
         if hover_t > 0.01 {
             ui.painter().rect_filled(
