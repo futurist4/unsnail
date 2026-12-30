@@ -6,7 +6,11 @@
 
 **Native Windows uninstaller and deep leftover cleaner built in Rust.**
 
-[Download](https://github.com/waybetterui/unsnail/releases/latest) &middot; [Capabilities](#capabilities) &middot; [Scan Modes](#scan-modes) &middot; [Build from Source](#building-from-source)
+<p align="center">
+  <a href="https://www.rust-lang.org/"><img src="https://skillicons.dev/icons?i=rust&theme=dark" alt="Built with Rust" height="36" /></a>
+</p>
+
+[Download](https://github.com/futurist4/unsnail/releases/latest) &middot; [Capabilities](#capabilities) &middot; [Scan Modes](#scan-modes) &middot; [Build from Source](#building-from-source)
 
 </div>
 
@@ -42,7 +46,7 @@ Built for Windows 10 and Windows 11, UnSnail scales cleanly on 4K HiDPI displays
 
 ## Download & Verification
 
-Download the latest release from [**GitHub Releases**](https://github.com/waybetterui/unsnail/releases/latest):
+Download the latest release from [**GitHub Releases**](https://github.com/futurist4/unsnail/releases/latest):
 
 - **`unsnail.exe`** — full edition (Details & Icons views, Forced Uninstall, Backup Manager, Properties inspector, Options, System Tray).
 - **`unsnail-portable.exe`** — compact, single-window portable edition with instant search, 3-column list, right-click cleanup, and zero-trace local backups in `unsnail_data\backups`.
@@ -60,7 +64,7 @@ Get-FileHash -Algorithm SHA256 .\unsnail-portable.exe
 Requires Windows 10/11 (x64) and the [Rust toolchain](https://rustup.rs/) (`x86_64-pc-windows-msvc`).
 
 ```bat
-git clone https://github.com/waybetterui/unsnail.git
+git clone https://github.com/futurist4/unsnail.git
 cd unsnail
 build.bat
 ```
@@ -71,7 +75,7 @@ build.bat
 
 ## Credits
 
-Created and maintained by **[waybetterui](https://github.com/waybetterui)**.
+Created and maintained by **[futurista](https://github.com/futurist4)**.
 
 ## License
 

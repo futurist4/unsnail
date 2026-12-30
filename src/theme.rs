@@ -9,27 +9,68 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
-use windows_sys::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, InvalidateRect,
+    ReleaseDC, SelectObject, ValidateRect, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+};
 use windows_sys::Win32::Networking::WinHttp::{
     WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
     WINHTTP_FLAG_SECURE,
 };
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumThreadWindows, GetWindowLongPtrW, IsWindowVisible,
-    MessageBoxW, SetWindowLongPtrW, GWLP_WNDPROC, GWL_STYLE, MB_ICONERROR, MB_OK, SWP_NOSIZE,
-    SW_SHOWNORMAL, WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_PAINT, WM_SIZE,
-    WM_SIZING, WM_WINDOWPOSCHANGED, WNDPROC, WS_CAPTION,
+    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumThreadWindows, GetSystemMetrics, GetWindowLongPtrW, IsWindowVisible, MessageBoxW,
+    PeekMessageW, RegisterClassW, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, UnregisterClassW, UpdateLayeredWindow, GWLP_WNDPROC, GWL_STYLE,
+    MB_ICONERROR, MB_OK, MSG, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN, SWP_NOSIZE, SW_SHOWNOACTIVATE,
+    SW_SHOWNORMAL, ULW_ALPHA, WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_PAINT,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_WINDOWPOSCHANGED, WNDCLASSW, WNDPROC, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 static DRAG_HOOK_INSTALLED: AtomicBool = AtomicBool::new(false);
 static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static IN_DRAG_MOVE: AtomicBool = AtomicBool::new(false);
 static DRAG_RESIZED: AtomicBool = AtomicBool::new(false);
+static REDUCED_MOTION_INIT: AtomicBool = AtomicBool::new(false);
+static REDUCED_MOTION: AtomicBool = AtomicBool::new(false);
+
+fn refresh_os_reduced_motion() {
+    unsafe {
+        let mut client_anim: BOOL = 1;
+        let ok = SystemParametersInfoW(
+            0x1042,
+            0,
+            &mut client_anim as *mut BOOL as *mut std::ffi::c_void,
+            0,
+        );
+        let reduced = ok != 0 && client_anim == 0;
+        REDUCED_MOTION.store(reduced, Ordering::Relaxed);
+        REDUCED_MOTION_INIT.store(true, Ordering::Relaxed);
+    }
+}
+
+pub fn prefers_reduced_motion() -> bool {
+    if !REDUCED_MOTION_INIT.load(Ordering::Relaxed) {
+        refresh_os_reduced_motion();
+    }
+    REDUCED_MOTION.load(Ordering::Relaxed)
+}
+
+pub fn anim_time(base: f32) -> f32 {
+    if prefers_reduced_motion() {
+        0.0
+    } else {
+        base
+    }
+}
 
 pub fn ensure_smooth_drag_hook() {
     if DRAG_HOOK_INSTALLED.load(Ordering::Relaxed) {
@@ -48,6 +89,7 @@ pub fn ensure_smooth_drag_hook() {
         if DRAG_HOOK_INSTALLED.swap(true, Ordering::SeqCst) {
             return;
         }
+        refresh_os_reduced_motion();
         let dark: BOOL = 1;
         let _ = DwmSetWindowAttribute(
             target,
@@ -137,6 +179,10 @@ unsafe extern "system" fn smooth_drag_wndproc(
                 ValidateRect(hwnd, std::ptr::null());
                 return 0;
             }
+            call_orig(msg, wparam, lparam)
+        }
+        WM_SETTINGCHANGE => {
+            refresh_os_reduced_motion();
             call_orig(msg, wparam, lparam)
         }
         _ => call_orig(msg, wparam, lparam),
@@ -303,9 +349,271 @@ pub const ACCENT_DANGER_BORDER: Color32 = Color32::from_rgb(212, 62, 54);
 pub const ACCENT_SUCCESS: Color32 = Color32::from_rgb(76, 175, 80);
 pub const ACCENT_WARNING: Color32 = Color32::from_rgb(210, 153, 34);
 
-pub const ANIM_FAST: f32 = 0.12;
+pub const ANIM_FAST: f32 = 0.10;
 pub const ANIM_MED: f32 = 0.18;
-pub const ANIM_VIEW: f64 = 0.16;
+pub const ANIM_SLOW: f32 = 0.24;
+pub const ANIM_VIEW: f64 = 0.18;
+
+pub const SPACE_XS: f32 = 4.0;
+pub const SPACE_SM: f32 = 8.0;
+pub const SPACE_MD: f32 = 12.0;
+pub const SPACE_LG: f32 = 16.0;
+pub const SPACE_XL: f32 = 24.0;
+pub const SPACE_2XL: f32 = 32.0;
+pub const SETTINGS_COL_MAX_W: f32 = 820.0;
+pub const RADIUS_SM: u8 = 4;
+pub const RADIUS_MD: u8 = 8;
+
+pub fn play_startup_logo_splash() {
+    if prefers_reduced_motion() {
+        return;
+    }
+    let Ok(dyn_img) = image::load_from_memory(LOGO_BYTES) else {
+        return;
+    };
+    let rgba = dyn_img.to_rgba8();
+    let src_w = rgba.width() as usize;
+    let src_h = rgba.height() as usize;
+    let src = rgba.as_raw();
+    if src_w == 0 || src_h == 0 {
+        return;
+    }
+
+    unsafe {
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(800);
+        let screen_h = GetSystemMetrics(SM_CYSCREEN).max(600);
+        let canvas = ((screen_h as f32 * 0.24).round() as i32).clamp(220, 420);
+        let pos_x = (screen_w - canvas) / 2;
+        let pos_y = (screen_h - canvas) / 2;
+
+        let class_name: Vec<u16> = OsStr::new("UnSnailSplashClass")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let hinst = GetModuleHandleW(std::ptr::null());
+
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(DefWindowProcW),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            class_name.as_ptr(),
+            std::ptr::null(),
+            WS_POPUP,
+            pos_x,
+            pos_y,
+            canvas,
+            canvas,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            hinst,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            UnregisterClassW(class_name.as_ptr(), hinst);
+            return;
+        }
+
+        let screen_dc = GetDC(std::ptr::null_mut());
+        let mem_dc = CreateCompatibleDC(screen_dc);
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = canvas;
+        bmi.bmiHeader.biHeight = -canvas;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bits_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(
+            mem_dc,
+            &bmi,
+            DIB_RGB_COLORS,
+            &mut bits_ptr,
+            std::ptr::null_mut(),
+            0,
+        );
+        if dib.is_null() || bits_ptr.is_null() {
+            if !dib.is_null() {
+                DeleteObject(dib);
+            }
+            DeleteDC(mem_dc);
+            ReleaseDC(std::ptr::null_mut(), screen_dc);
+            DestroyWindow(hwnd);
+            UnregisterClassW(class_name.as_ptr(), hinst);
+            return;
+        }
+
+        let old_obj = SelectObject(mem_dc, dib);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        let pixel_count = (canvas * canvas) as usize;
+        let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, pixel_count);
+        let half = canvas as f32 * 0.5;
+        let base_logo = canvas as f32 * 0.52;
+
+        let start = std::time::Instant::now();
+        let total = 0.88_f32;
+        let mut msg: MSG = std::mem::zeroed();
+
+        loop {
+            while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            let elapsed = start.elapsed().as_secs_f32();
+            if elapsed >= total {
+                break;
+            }
+
+            let enter_e = ease_out_cubic((elapsed / 0.36).clamp(0.0, 1.0));
+            let exit_e = ease_in_out_cubic(((elapsed - 0.58) / 0.30).clamp(0.0, 1.0));
+            let alpha_master = (enter_e * (1.0 - exit_e)).clamp(0.0, 1.0);
+            let logo_size = base_logo * ((0.64 + 0.36 * enter_e) + 0.14 * exit_e);
+            let logo_half = logo_size * 0.5;
+            let ring_t = ease_out_cubic((elapsed / 0.62).clamp(0.0, 1.0));
+            let ring_r = base_logo * (0.48 + 0.38 * ring_t);
+            let ring_alpha = ((1.0 - ring_t) * 0.72 * (1.0 - exit_e)).clamp(0.0, 1.0);
+            let halo_r = logo_size * 0.68;
+
+            pixels.fill(0);
+
+            for py in 0..canvas {
+                let dy = py as f32 + 0.5 - half;
+                let row_off = (py as usize) * (canvas as usize);
+                for px in 0..canvas {
+                    let dx = px as f32 + 0.5 - half;
+                    let dist = (dx * dx + dy * dy).sqrt();
+
+                    let mut out_r = 0.0_f32;
+                    let mut out_g = 0.0_f32;
+                    let mut out_b = 0.0_f32;
+                    let mut out_a = 0.0_f32;
+
+                    if dist < halo_r {
+                        let t = 1.0 - (dist / halo_r);
+                        let ha = t * t * 0.22 * alpha_master;
+                        out_r += ACCENT_BLUE.r() as f32 * ha;
+                        out_g += ACCENT_BLUE.g() as f32 * ha;
+                        out_b += ACCENT_BLUE.b() as f32 * ha;
+                        out_a += ha;
+                    }
+
+                    if ring_alpha > 0.005 {
+                        let rd = (dist - ring_r).abs();
+                        if rd < 1.8 {
+                            let ra = ((1.8 - rd) / 1.8) * ring_alpha;
+                            out_r = out_r * (1.0 - ra) + ACCENT_BLUE_BORDER.r() as f32 * ra;
+                            out_g = out_g * (1.0 - ra) + ACCENT_BLUE_BORDER.g() as f32 * ra;
+                            out_b = out_b * (1.0 - ra) + ACCENT_BLUE_BORDER.b() as f32 * ra;
+                            out_a = out_a * (1.0 - ra) + ra;
+                        }
+                    }
+
+                    if dx.abs() < logo_half && dy.abs() < logo_half {
+                        let u = ((dx + logo_half) / logo_size) * (src_w - 1) as f32;
+                        let v = ((dy + logo_half) / logo_size) * (src_h - 1) as f32;
+                        let x0 = (u.floor() as usize).min(src_w - 1);
+                        let y0 = (v.floor() as usize).min(src_h - 1);
+                        let x1 = (x0 + 1).min(src_w - 1);
+                        let y1 = (y0 + 1).min(src_h - 1);
+                        let fx = u - x0 as f32;
+                        let fy = v - y0 as f32;
+
+                        let i00 = (y0 * src_w + x0) * 4;
+                        let i10 = (y0 * src_w + x1) * 4;
+                        let i01 = (y1 * src_w + x0) * 4;
+                        let i11 = (y1 * src_w + x1) * 4;
+
+                        let w00 = (1.0 - fx) * (1.0 - fy);
+                        let w10 = fx * (1.0 - fy);
+                        let w01 = (1.0 - fx) * fy;
+                        let w11 = fx * fy;
+
+                        let la = ((src[i00 + 3] as f32 * w00
+                            + src[i10 + 3] as f32 * w10
+                            + src[i01 + 3] as f32 * w01
+                            + src[i11 + 3] as f32 * w11)
+                            / 255.0)
+                            * alpha_master;
+
+                        if la > 0.002 {
+                            let lr = src[i00] as f32 * w00
+                                + src[i10] as f32 * w10
+                                + src[i01] as f32 * w01
+                                + src[i11] as f32 * w11;
+                            let lg = src[i00 + 1] as f32 * w00
+                                + src[i10 + 1] as f32 * w10
+                                + src[i01 + 1] as f32 * w01
+                                + src[i11 + 1] as f32 * w11;
+                            let lb = src[i00 + 2] as f32 * w00
+                                + src[i10 + 2] as f32 * w10
+                                + src[i01 + 2] as f32 * w01
+                                + src[i11 + 2] as f32 * w11;
+
+                            out_r = out_r * (1.0 - la) + lr * la;
+                            out_g = out_g * (1.0 - la) + lg * la;
+                            out_b = out_b * (1.0 - la) + lb * la;
+                            out_a = out_a * (1.0 - la) + la;
+                        }
+                    }
+
+                    let a8 = (out_a.clamp(0.0, 1.0) * 255.0).round() as u32;
+                    let r8 = (out_r.clamp(0.0, 255.0)).round() as u32;
+                    let g8 = (out_g.clamp(0.0, 255.0)).round() as u32;
+                    let b8 = (out_b.clamp(0.0, 255.0)).round() as u32;
+                    pixels[row_off + px as usize] = (a8 << 24) | (r8 << 16) | (g8 << 8) | b8;
+                }
+            }
+
+            let dst_pt = POINT { x: pos_x, y: pos_y };
+            let win_size = SIZE {
+                cx: canvas,
+                cy: canvas,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                &dst_pt,
+                &win_size,
+                mem_dc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+        DestroyWindow(hwnd);
+        UnregisterClassW(class_name.as_ptr(), hinst);
+    }
+}
 
 pub const LOGO_BYTES: &[u8] = include_bytes!("asset/logo.png");
 
@@ -354,6 +662,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
 
 pub fn apply_enterprise_dark_theme(ctx: &egui::Context) {
     configure_fonts(ctx);
+    ctx.options_mut(|o| {
+        o.line_scroll_speed = 56.0;
+    });
 
     let mut style = (*ctx.style()).clone();
     style.text_styles = [
@@ -365,19 +676,32 @@ pub fn apply_enterprise_dark_theme(ctx: &egui::Context) {
     ]
     .into();
 
-    style.animation_time = 0.14;
+    style.animation_time = anim_time(0.14);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.spacing.button_padding = egui::vec2(12.0, 5.0);
     style.spacing.window_margin = Margin::same(16);
     style.spacing.interact_size = egui::vec2(36.0, 26.0);
-    style.spacing.scroll = egui::style::ScrollStyle::thin();
-    style.spacing.scroll.bar_width = 7.0;
-    style.spacing.scroll.floating = false;
-    style.scroll_animation = egui::style::ScrollAnimation::new(1500.0, egui::Rangef::new(0.08, 0.20));
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 10.0,
+        handle_min_length: 36.0,
+        bar_inner_margin: 4.0,
+        bar_outer_margin: 5.0,
+        floating_width: 5.0,
+        floating_allocated_width: 14.0,
+        foreground_color: false,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 0.0,
+        active_handle_opacity: 0.0,
+        interact_handle_opacity: 0.0,
+    };
+    style.scroll_animation = egui::style::ScrollAnimation::new(1800.0, egui::Rangef::new(0.08, 0.22));
 
     let mut visuals = Visuals::dark();
     visuals.dark_mode = true;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.override_text_color = None;
     visuals.panel_fill = BG_GRID;
     visuals.window_fill = BG_CHROME;
     visuals.faint_bg_color = BG_ROW_ALT;
@@ -416,19 +740,19 @@ pub fn apply_enterprise_dark_theme(ctx: &egui::Context) {
     visuals.widgets.inactive.weak_bg_fill = BG_CONTROL;
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER_CONTROL);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(3);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
 
     visuals.widgets.hovered.bg_fill = BG_HOVER;
     visuals.widgets.hovered.weak_bg_fill = BG_HOVER;
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, Color32::from_rgb(92, 92, 98));
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(3);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
 
     visuals.widgets.active.bg_fill = BG_SELECTED;
     visuals.widgets.active.weak_bg_fill = BG_SELECTED;
     visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, ACCENT_BLUE);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0_f32, TEXT_PRIMARY);
-    visuals.widgets.active.corner_radius = CornerRadius::same(3);
+    visuals.widgets.active.corner_radius = CornerRadius::same(5);
 
     visuals.widgets.open.bg_fill = BG_HOVER;
     visuals.widgets.open.weak_bg_fill = BG_HOVER;
@@ -442,33 +766,496 @@ pub fn apply_enterprise_dark_theme(ctx: &egui::Context) {
     ctx.set_style_of(egui::Theme::Light, style);
 }
 
-pub fn toolbar_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY).size(12.5))
-        .fill(BG_CONTROL)
-        .stroke(Stroke::new(1.0_f32, BORDER_CONTROL))
-        .corner_radius(CornerRadius::same(3))
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GlowKind {
+    Primary,
+    Secondary,
+    Danger,
 }
 
-pub fn primary_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(label).color(Color32::WHITE).size(12.5))
-        .fill(ACCENT_BLUE)
-        .stroke(Stroke::new(1.0_f32, ACCENT_BLUE_BORDER))
-        .corner_radius(CornerRadius::same(3))
+pub struct GlowButton<'a> {
+    label: &'a str,
+    kind: GlowKind,
+    active: bool,
+    min_h: f32,
 }
 
-pub fn danger_button(label: &str) -> egui::Button<'_> {
-    egui::Button::new(egui::RichText::new(label).color(Color32::WHITE).size(12.5))
-        .fill(ACCENT_DANGER)
-        .stroke(Stroke::new(1.0_f32, ACCENT_DANGER_BORDER))
-        .corner_radius(CornerRadius::same(3))
+impl<'a> GlowButton<'a> {
+    pub fn active(mut self, active: bool) -> Self {
+        self.active = active;
+        self
+    }
+}
+
+impl<'a> egui::Widget for GlowButton<'a> {
+    fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let enabled = ui.is_enabled();
+        let font = FontId::new(12.5, FontFamily::Proportional);
+        let galley = ui.painter().layout_no_wrap(
+            self.label.to_string(),
+            font.clone(),
+            if enabled { TEXT_PRIMARY } else { TEXT_MUTED },
+        );
+        let pad_x = 14.0_f32;
+        let desired = egui::vec2((galley.size().x + pad_x * 2.0).max(58.0), self.min_h);
+        let sense = if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let (rect, mut resp) = ui.allocate_exact_size(desired, sense);
+        if enabled {
+            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+        }
+
+        let ctx = ui.ctx();
+        let id = resp.id;
+        let hovered = enabled && resp.hovered();
+        let pressed = enabled && resp.is_pointer_button_down_on();
+        let focused = enabled && resp.has_focus();
+
+        let hov_t = ease_out_cubic(ctx.animate_bool_with_time(
+            id.with("glow_h"),
+            hovered,
+            anim_time(ANIM_FAST),
+        ));
+        let act_t = ease_out_cubic(ctx.animate_bool_with_time(
+            id.with("glow_a"),
+            self.active,
+            anim_time(ANIM_FAST),
+        ));
+        let prs_t = ctx.animate_bool_with_time(
+            id.with("glow_p"),
+            pressed,
+            anim_time(0.06),
+        );
+        let foc_t = ctx.animate_bool_with_time(
+            id.with("glow_f"),
+            focused,
+            anim_time(ANIM_FAST),
+        );
+
+        let sheen_id = id.with("glow_sheen");
+        let now = ctx.input(|i| i.time);
+        let mut sheen_pos = -1.0_f32;
+        if !prefers_reduced_motion() && enabled {
+            if hovered {
+                let start_t = ctx.data_mut(|d| {
+                    *d.get_temp_mut_or_insert_with(sheen_id, || now)
+                });
+                let el = (now - start_t) as f32;
+                let dur = 0.42_f32;
+                if el < dur {
+                    sheen_pos = ease_out_cubic(el / dur);
+                    ctx.request_repaint();
+                }
+            } else {
+                ctx.data_mut(|d| d.remove::<f64>(sheen_id));
+            }
+        }
+
+        let glow_rgb = match self.kind {
+            GlowKind::Primary => Color32::from_rgb(139, 92, 246),
+            GlowKind::Secondary => Color32::from_rgb(124, 58, 237),
+            GlowKind::Danger => Color32::from_rgb(220, 62, 54),
+        };
+
+        let (rest_fill, hov_fill, prs_fill, rest_border, hov_border, rest_text) = match self.kind {
+            GlowKind::Primary => (
+                ACCENT_BLUE,
+                Color32::from_rgb(139, 78, 248),
+                Color32::from_rgb(106, 46, 212),
+                ACCENT_BLUE_BORDER,
+                Color32::from_rgb(184, 152, 255),
+                Color32::WHITE,
+            ),
+            GlowKind::Secondary => (
+                Color32::from_rgb(38, 38, 43),
+                Color32::from_rgb(48, 42, 62),
+                Color32::from_rgb(34, 28, 48),
+                Color32::from_rgb(68, 68, 76),
+                Color32::from_rgb(148, 108, 248),
+                TEXT_PRIMARY,
+            ),
+            GlowKind::Danger => (
+                ACCENT_DANGER,
+                Color32::from_rgb(210, 54, 46),
+                Color32::from_rgb(156, 34, 28),
+                ACCENT_DANGER_BORDER,
+                Color32::from_rgb(245, 118, 112),
+                Color32::WHITE,
+            ),
+        };
+
+        let draw_rect = rect.shrink(0.5 * prs_t);
+        let radius = CornerRadius::same(6);
+        let intensity = match self.kind {
+            GlowKind::Primary | GlowKind::Danger => {
+                if enabled {
+                    (0.32 + 0.68 * hov_t).max(act_t) * (1.0 - 0.35 * prs_t)
+                } else {
+                    0.0
+                }
+            }
+            GlowKind::Secondary => {
+                if enabled {
+                    (hov_t.max(act_t * 0.85)) * (1.0 - 0.35 * prs_t)
+                } else {
+                    0.0
+                }
+            }
+        };
+
+        let painter = ui.painter();
+
+        if intensity > 0.01 {
+            for (expand, alpha_k) in [
+                (5.5_f32, 0.045_f32),
+                (3.8_f32, 0.085_f32),
+                (2.3_f32, 0.13_f32),
+                (1.1_f32, 0.18_f32),
+            ] {
+                let a = (intensity * alpha_k * 255.0).round() as u8;
+                if a > 0 {
+                    painter.rect_filled(
+                        draw_rect.expand(expand),
+                        CornerRadius::same((6.0 + expand).round() as u8),
+                        Color32::from_rgba_unmultiplied(glow_rgb.r(), glow_rgb.g(), glow_rgb.b(), a),
+                    );
+                }
+            }
+        }
+
+        let (fill, border_col, text_col) = if !enabled {
+            (
+                Color32::from_rgb(33, 33, 37),
+                Color32::from_rgb(50, 50, 56),
+                TEXT_MUTED,
+            )
+        } else {
+            let active_fill = if self.kind == GlowKind::Secondary && act_t > 0.01 {
+                lerp_color(rest_fill, BG_SELECTED, act_t)
+            } else {
+                rest_fill
+            };
+            let active_border = if self.kind == GlowKind::Secondary && act_t > 0.01 {
+                lerp_color(rest_border, ACCENT_BLUE_BORDER, act_t)
+            } else {
+                rest_border
+            };
+            let f = lerp_color(lerp_color(active_fill, hov_fill, hov_t), prs_fill, prs_t);
+            let b = lerp_color(active_border, hov_border, hov_t.max(act_t));
+            let tc = lerp_color(rest_text, Color32::WHITE, hov_t.max(act_t));
+            (f, b, tc)
+        };
+
+        painter.rect(
+            draw_rect,
+            radius,
+            fill,
+            Stroke::new(1.0_f32, border_col),
+            egui::StrokeKind::Inside,
+        );
+
+        if sheen_pos >= 0.0 {
+            let clipped = painter.with_clip_rect(draw_rect.shrink(1.0));
+            let travel = draw_rect.width() + 56.0;
+            let cx = draw_rect.left() - 28.0 + travel * sheen_pos;
+            let fade = (1.0 - (sheen_pos * 2.0 - 1.0).abs()).clamp(0.0, 1.0);
+            for (w, k) in [(44.0_f32, 0.35_f32), (24.0_f32, 0.65_f32), (10.0_f32, 1.0_f32)] {
+                let sa = (fade * 14.0 * k).round() as u8;
+                if sa > 0 {
+                    let band = egui::Rect::from_center_size(
+                        egui::pos2(cx, draw_rect.center().y),
+                        egui::vec2(w, draw_rect.height()),
+                    );
+                    clipped.rect_filled(
+                        band,
+                        CornerRadius::same(4),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, sa),
+                    );
+                }
+            }
+        }
+
+        if foc_t > 0.02 {
+            let fa = (foc_t * 235.0).round() as u8;
+            painter.rect_stroke(
+                draw_rect.expand(2.2),
+                CornerRadius::same(8),
+                Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(196, 181, 253, fa)),
+                egui::StrokeKind::Outside,
+            );
+        }
+
+        let text_galley = painter.layout_no_wrap(self.label.to_string(), font, text_col);
+        let text_pos = egui::pos2(
+            draw_rect.center().x - text_galley.size().x * 0.5,
+            draw_rect.center().y - text_galley.size().y * 0.5 + 0.5 * prs_t,
+        );
+        painter
+            .with_clip_rect(draw_rect.shrink2(egui::vec2(6.0, 2.0)))
+            .galley(text_pos, text_galley, text_col);
+
+        resp
+    }
+}
+
+pub fn toolbar_button(label: &str) -> GlowButton<'_> {
+    GlowButton {
+        label,
+        kind: GlowKind::Secondary,
+        active: false,
+        min_h: 28.0,
+    }
+}
+
+pub fn primary_button(label: &str) -> GlowButton<'_> {
+    GlowButton {
+        label,
+        kind: GlowKind::Primary,
+        active: false,
+        min_h: 28.0,
+    }
+}
+
+pub fn danger_button(label: &str) -> GlowButton<'_> {
+    GlowButton {
+        label,
+        kind: GlowKind::Danger,
+        active: false,
+        min_h: 28.0,
+    }
 }
 
 pub fn group_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(BG_CHROME)
         .stroke(Stroke::new(1.0_f32, BORDER_GRID))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::same(16))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::same(SPACE_LG as i8))
+}
+
+#[allow(dead_code)]
+pub fn settings_card_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(BG_CHROME)
+        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
+        .corner_radius(CornerRadius::same(RADIUS_MD))
+        .inner_margin(Margin::ZERO)
+}
+
+#[allow(dead_code)]
+pub fn settings_section_header(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(14.5).strong().color(TEXT_PRIMARY));
+    ui.add_space(SPACE_SM);
+}
+
+#[allow(dead_code)]
+pub fn settings_hairline(ui: &mut egui::Ui) {
+    let w = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0_f32, BORDER_GRID),
+    );
+}
+
+pub fn paint_glow_scrollbar<R>(
+    ui: &egui::Ui,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+    always_visible: bool,
+) {
+    let view_h = out.inner_rect.height();
+    let content_h = out.content_size.y;
+    let scrollable = content_h > view_h + 0.5;
+    if !scrollable && !always_visible {
+        return;
+    }
+
+    let scroll_style = ui.spacing().scroll;
+    let show_factor = ui.ctx().animate_bool_responsive(
+        out.id.with("v"),
+        always_visible || scrollable,
+    );
+    if show_factor <= 0.01 {
+        return;
+    }
+
+    let right_edge = out.inner_rect.right() + show_factor * scroll_style.floating_allocated_width;
+    let track_top = out.inner_rect.top() + 4.0;
+    let track_bottom = (out.inner_rect.bottom() - 4.0).max(track_top + 8.0);
+    let track_h = (track_bottom - track_top).max(1.0);
+
+    let area_rect = egui::Rect::from_min_max(
+        out.inner_rect.min,
+        egui::pos2(right_edge, out.inner_rect.bottom()),
+    );
+    let bar_resp = ui.ctx().read_response(out.id.with(1usize));
+    let bar_hovered = bar_resp
+        .as_ref()
+        .is_some_and(|r| r.hovered() || r.dragged() || r.is_pointer_button_down_on());
+    let bar_dragged = bar_resp
+        .as_ref()
+        .is_some_and(|r| r.dragged() || r.is_pointer_button_down_on());
+    if bar_hovered {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let area_hovered = ui.rect_contains_pointer(area_rect) || bar_hovered;
+
+    let prev_id = out.id.with("glow_sb_prev_off");
+    let prev_off = ui
+        .ctx()
+        .data(|d| d.get_temp::<f32>(prev_id).unwrap_or(out.state.offset.y));
+    let moving = (out.state.offset.y - prev_off).abs() > 0.2;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(prev_id, out.state.offset.y));
+    if moving || bar_dragged {
+        ui.ctx().request_repaint();
+    }
+
+    let area_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        out.id.with("glow_sb_area"),
+        area_hovered,
+        anim_time(ANIM_FAST),
+    ));
+    let hov_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        out.id.with("glow_sb_hov"),
+        bar_hovered,
+        anim_time(ANIM_FAST),
+    ));
+    let drag_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        out.id.with("glow_sb_drag"),
+        bar_dragged,
+        anim_time(ANIM_FAST),
+    ));
+    let act_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+        out.id.with("glow_sb_act"),
+        moving || bar_hovered,
+        anim_time(ANIM_SLOW),
+    ));
+
+    let energy = (hov_t * 0.85 + act_t * 0.45 + drag_t * 0.35).clamp(0.0, 1.0);
+    let width = egui::lerp(
+        5.0..=9.5,
+        (hov_t * 0.78 + act_t * 0.22 + area_t * 0.14).clamp(0.0, 1.0),
+    ) * show_factor;
+    let max_x = right_edge - scroll_style.bar_outer_margin;
+    let min_x = max_x - width;
+    let track_rect = egui::Rect::from_min_max(
+        egui::pos2(min_x, track_top),
+        egui::pos2(max_x, track_bottom),
+    );
+    let track_r = (width * 0.5).ceil() as u8;
+    let painter = ui.painter();
+
+    let groove_fill = lerp_color(
+        Color32::from_rgba_unmultiplied(255, 255, 255, ((8.0 + 10.0 * area_t) * show_factor) as u8),
+        Color32::from_rgba_unmultiplied(139, 92, 246, (34.0 * show_factor) as u8),
+        energy,
+    );
+    let groove_stroke = Stroke::new(
+        1.0_f32,
+        Color32::from_rgba_unmultiplied(139, 92, 246, (44.0 * energy * show_factor) as u8),
+    );
+    painter.rect(
+        track_rect,
+        CornerRadius::same(track_r),
+        groove_fill,
+        groove_stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    if !scrollable {
+        return;
+    }
+
+    let max_off = (content_h - view_h).max(1.0);
+    let thumb_len = ((view_h / content_h) * track_h)
+        .max(scroll_style.handle_min_length)
+        .min(track_h);
+    let travel = (track_h - thumb_len).max(0.0);
+    let frac = (out.state.offset.y / max_off).clamp(0.0, 1.0);
+    let thumb_top = track_top + frac * travel;
+    let thumb_rect = egui::Rect::from_min_size(
+        egui::pos2(min_x, thumb_top),
+        egui::vec2(width, thumb_len),
+    );
+
+    let outer_alpha = ((18.0 + 50.0 * energy) * show_factor).round() as u8;
+    let inner_alpha = ((24.0 + 68.0 * energy) * show_factor).round() as u8;
+    painter.rect_filled(
+        thumb_rect.expand2(egui::vec2(3.2, 4.0)),
+        CornerRadius::same(track_r.saturating_add(4)),
+        Color32::from_rgba_unmultiplied(124, 58, 237, outer_alpha),
+    );
+    painter.rect_filled(
+        thumb_rect.expand2(egui::vec2(1.4, 2.0)),
+        CornerRadius::same(track_r.saturating_add(2)),
+        Color32::from_rgba_unmultiplied(167, 139, 250, inner_alpha),
+    );
+
+    let idle_thumb = Color32::from_rgba_unmultiplied(138, 118, 196, (180.0 * show_factor) as u8);
+    let active_thumb = lerp_color(ACCENT_BLUE_BORDER, Color32::from_rgb(196, 181, 253), drag_t);
+    let thumb_fill = lerp_color(idle_thumb, active_thumb, energy);
+    let rim_alpha = ((44.0 + 136.0 * energy) * show_factor).round() as u8;
+    painter.rect(
+        thumb_rect,
+        CornerRadius::same(track_r),
+        thumb_fill,
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(221, 214, 254, rim_alpha)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+#[allow(dead_code)]
+pub fn settings_action_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    subtitle_col: Color32,
+    subtitle_mono: bool,
+    trailing_reserve_w: f32,
+    add_trailing: impl FnOnce(&mut egui::Ui),
+) {
+    let inner_w = (width - SPACE_LG * 2.0).max(160.0);
+    let text_w = if trailing_reserve_w > 0.0 {
+        (inner_w - trailing_reserve_w - SPACE_LG).max(120.0)
+    } else {
+        inner_w
+    };
+    egui::Frame::new()
+        .inner_margin(Margin::symmetric(SPACE_LG as i8, SPACE_MD as i8))
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.set_max_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(text_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_max_width(text_w);
+                        ui.spacing_mut().item_spacing.y = SPACE_XS;
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(title).size(13.0).color(TEXT_PRIMARY),
+                            )
+                            .wrap(),
+                        );
+                        let mut sub = egui::RichText::new(subtitle).size(11.5).color(subtitle_col);
+                        if subtitle_mono {
+                            sub = sub.monospace();
+                        }
+                        ui.add(egui::Label::new(sub).wrap());
+                    },
+                );
+                if trailing_reserve_w > 0.0 {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), add_trailing);
+                }
+            });
+        });
 }
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -485,6 +1272,16 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
 pub fn ease_out_cubic(t: f32) -> f32 {
     let inv = 1.0 - t.clamp(0.0, 1.0);
     1.0 - inv * inv * inv
+}
+
+pub fn ease_in_out_cubic(t: f32) -> f32 {
+    let c = t.clamp(0.0, 1.0);
+    if c < 0.5 {
+        4.0 * c * c * c
+    } else {
+        let f = -2.0 * c + 2.0;
+        1.0 - (f * f * f) * 0.5
+    }
 }
 
 pub fn segmented_control<T: Copy + PartialEq>(
@@ -514,7 +1311,7 @@ pub fn segmented_control<T: Copy + PartialEq>(
     let anim_idx = ui.ctx().animate_value_with_time(
         ui.id().with(("seg_idx", &id_salt)),
         active_idx,
-        ANIM_MED,
+        anim_time(ANIM_MED),
     );
 
     let pad = 2.0_f32;
@@ -523,7 +1320,23 @@ pub fn segmented_control<T: Copy + PartialEq>(
         egui::pos2(track_rect.left() + pad + anim_idx * cell_w, track_rect.top() + pad),
         egui::vec2(cell_w, height - pad * 2.0),
     );
-    ui.painter().rect_filled(pill_rect, CornerRadius::same(4), ACCENT_BLUE);
+    ui.painter().rect_filled(
+        pill_rect.expand(3.0),
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(124, 58, 237, 24),
+    );
+    ui.painter().rect_filled(
+        pill_rect.expand(1.4),
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(139, 92, 246, 36),
+    );
+    ui.painter().rect(
+        pill_rect,
+        CornerRadius::same(4),
+        ACCENT_BLUE,
+        Stroke::new(1.0_f32, ACCENT_BLUE_BORDER),
+        egui::StrokeKind::Inside,
+    );
 
     for (i, (val, label)) in items.iter().enumerate() {
         let cell = egui::Rect::from_min_size(
@@ -553,24 +1366,22 @@ pub fn segmented_control<T: Copy + PartialEq>(
     }
 }
 
-pub fn fluent_toggle(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, on: &mut bool) -> egui::Response {
-    let desired = egui::vec2(40.0, 20.0);
-    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
-    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-    if resp.clicked() {
-        *on = !*on;
-        resp.mark_changed();
-    }
-
+fn paint_toggle_visual(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    id_salt: impl std::hash::Hash,
+    on: bool,
+    hovered: bool,
+) {
     let on_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
         ui.id().with(("toggle_on", &id_salt)),
-        *on,
-        ANIM_FAST,
+        on,
+        anim_time(ANIM_FAST),
     ));
     let hov_t = ui.ctx().animate_bool_with_time(
         ui.id().with(("toggle_hov", &id_salt)),
-        resp.hovered(),
-        ANIM_FAST,
+        hovered,
+        anim_time(ANIM_FAST),
     );
 
     let off_fill = lerp_color(BG_INPUT, BG_CONTROL, hov_t);
@@ -595,7 +1406,18 @@ pub fn fluent_toggle(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, on: &mut 
     let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), on_t);
     let thumb_col = lerp_color(Color32::from_rgb(208, 208, 212), Color32::WHITE, on_t);
     ui.painter().circle_filled(egui::pos2(cx, rect.center().y), thumb_r, thumb_col);
+}
 
+#[allow(dead_code)]
+pub fn fluent_toggle(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, on: &mut bool) -> egui::Response {
+    let desired = egui::vec2(40.0, 20.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    paint_toggle_visual(ui, rect, id_salt, *on, resp.hovered());
     resp
 }
 
@@ -618,12 +1440,12 @@ pub fn fluent_checkbox(
             let on_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
                 ui.id().with(("fchk_on", &id_salt)),
                 *checked,
-                ANIM_FAST,
+                anim_time(ANIM_FAST),
             ));
             let hov_t = ui.ctx().animate_bool_with_time(
                 ui.id().with(("fchk_hov", &id_salt)),
                 r.hovered(),
-                ANIM_FAST,
+                anim_time(ANIM_FAST),
             );
             let fill = lerp_color(
                 lerp_color(BG_INPUT, BG_CONTROL, hov_t),
@@ -676,37 +1498,71 @@ pub fn setting_toggle_row(
     value: &mut bool,
     width: f32,
 ) {
-    let row_h = 56.0;
+    let inner_w = (width - SPACE_LG * 2.0).max(160.0);
+    let toggle_w = 40.0_f32;
+    let state_w = 24.0_f32;
+    let trailing_w = state_w + SPACE_SM + toggle_w;
+    let text_w = (inner_w - trailing_w - SPACE_LG).max(120.0);
+
+    let title_galley = ui.painter().layout(
+        title.to_string(),
+        FontId::proportional(13.0),
+        TEXT_PRIMARY,
+        text_w,
+    );
+    let sub_galley = ui.painter().layout(
+        subtitle.to_string(),
+        FontId::proportional(11.5),
+        TEXT_SECONDARY,
+        text_w,
+    );
+    let content_h = (title_galley.size().y + SPACE_XS + sub_galley.size().y).max(20.0);
+    let row_h = (content_h + SPACE_MD * 2.0).max(52.0);
+
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, row_h), egui::Sense::click());
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    resp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title)
+    });
+    let hovered = resp.hovered();
     let hov_t = ui.ctx().animate_bool_with_time(
         ui.id().with(("srow_h", &id_salt)),
-        resp.hovered(),
-        ANIM_FAST,
+        hovered,
+        anim_time(ANIM_FAST),
     );
-    let bg = lerp_color(BG_CHROME, Color32::from_rgb(38, 38, 42), hov_t);
-    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+    if hov_t > 0.005 {
+        let bg = Color32::from_rgba_unmultiplied(44, 44, 49, (255.0 * hov_t) as u8);
+        ui.painter()
+            .rect_filled(rect.shrink(1.0), CornerRadius::same(RADIUS_SM), bg);
+    }
 
     if resp.clicked() {
         *value = !*value;
     }
 
-    let inner = rect.shrink2(egui::vec2(14.0, 8.0));
-    let mut child = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(inner)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    let text_x = rect.left() + SPACE_LG;
+    let top_y = rect.center().y - content_h * 0.5;
+    ui.painter()
+        .galley(egui::pos2(text_x, top_y), title_galley.clone(), TEXT_PRIMARY);
+    ui.painter().galley(
+        egui::pos2(text_x, top_y + title_galley.size().y + SPACE_XS),
+        sub_galley,
+        TEXT_SECONDARY,
     );
-    child.vertical(|ui| {
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(title).size(13.0).color(TEXT_PRIMARY));
-        ui.label(egui::RichText::new(subtitle).size(11.5).color(TEXT_SECONDARY));
-    });
-    child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        fluent_toggle(ui, id_salt, value);
-        ui.add_space(6.0);
-        let state_label = if *value { "On" } else { "Off" };
-        let state_col = if *value { TEXT_PRIMARY } else { TEXT_MUTED };
-        ui.label(egui::RichText::new(state_label).size(12.0).color(state_col));
-    });
+
+    let sw_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - SPACE_LG - toggle_w, rect.center().y - 10.0),
+        egui::vec2(toggle_w, 20.0),
+    );
+    paint_toggle_visual(ui, sw_rect, id_salt, *value, hovered);
+
+    let state_label = if *value { "On" } else { "Off" };
+    let state_col = if *value { TEXT_PRIMARY } else { TEXT_MUTED };
+    ui.painter().text(
+        egui::pos2(sw_rect.left() - SPACE_SM, rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        state_label,
+        FontId::proportional(12.0),
+        state_col,
+    );
 }

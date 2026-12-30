@@ -18,8 +18,8 @@ use apps::{
     uninstall_windows_app, InstalledApp, WindowsStoreApp,
 };
 use cleaner::{
-    backups_root_dir, execute_cleanup, remove_uninstall_entry, terminate_app_processes,
-    CleanupResult,
+    backups_root_dir, execute_cleanup, load_settings, remove_uninstall_entry, save_settings,
+    terminate_app_processes, AppSettings, CleanupResult,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Pos2,
@@ -36,12 +36,13 @@ use std::process::Command;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use theme::{
-    apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_out_cubic,
-    ensure_smooth_drag_hook, fluent_checkbox, http_get_https, lerp_color, load_logo_texture,
-    load_window_icon, open_external_url, primary_button, segmented_control, show_fatal_error,
-    toolbar_button, ACCENT_BLUE, ACCENT_SUCCESS, ANIM_FAST, ANIM_MED, ANIM_VIEW, BG_CHROME, BG_GRID,
-    BG_HEADER, BG_HOVER, BG_ROW_ALT, BG_SELECTED, BORDER_CONTROL, BORDER_GRID, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_time, apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_in_out_cubic,
+    ease_out_cubic, ensure_smooth_drag_hook, fluent_checkbox, http_get_https, lerp_color,
+    load_logo_texture, load_window_icon, open_external_url, prefers_reduced_motion, primary_button,
+    segmented_control, show_fatal_error, toolbar_button, paint_glow_scrollbar,
+    play_startup_logo_splash, ACCENT_BLUE, ACCENT_SUCCESS, ANIM_FAST, ANIM_MED, ANIM_SLOW,
+    ANIM_VIEW, BG_CHROME, BG_GRID, BG_HEADER, BG_HOVER, BG_INPUT, BG_ROW_ALT, BG_SELECTED,
+    BORDER_CONTROL, BORDER_GRID, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 const BG_RECENT: Color32 = Color32::from_rgb(38, 28, 56);
@@ -98,6 +99,8 @@ struct PortableApp {
     store_rx: Option<Receiver<Vec<WindowsStoreApp>>>,
     update_rx: Option<Receiver<UpdateStatus>>,
     update_status: UpdateStatus,
+    checking_updates: bool,
+    update_check_started: Option<std::time::Instant>,
     apps: Vec<InstalledApp>,
     row_cache: Vec<RowCache>,
     filtered_indices: Vec<usize>,
@@ -124,7 +127,9 @@ struct PortableApp {
     leftover_tab: LeftoverTab,
     last_cleanup: Option<CleanupResult>,
     confirm: Option<ConfirmKind>,
+    closing_modal: Option<(String, String, &'static str, bool)>,
     show_about: bool,
+    saved_settings: AppSettings,
 }
 
 struct RowCache {
@@ -137,10 +142,15 @@ struct RowCache {
 }
 
 impl PortableApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, apps: Vec<InstalledApp>) -> Self {
         apply_enterprise_dark_theme(&cc.egui_ctx);
         let logo = load_logo_texture(&cc.egui_ctx);
-        let apps = enumerate_installed_apps();
+        let saved = load_settings();
+        let tab = if saved.portable_store_tab {
+            PortableTab::StoreApps
+        } else {
+            PortableTab::Desktop
+        };
         let mut app = Self {
             logo,
             icons: HashMap::new(),
@@ -150,6 +160,8 @@ impl PortableApp {
             store_rx: None,
             update_rx: None,
             update_status: UpdateStatus::Idle,
+            checking_updates: false,
+            update_check_started: None,
             apps,
             row_cache: Vec::new(),
             filtered_indices: Vec::new(),
@@ -158,7 +170,7 @@ impl PortableApp {
             store_apps: Vec::new(),
             filtered_store_indices: Vec::new(),
             store_cache_dirty: true,
-            tab: PortableTab::Desktop,
+            tab,
             last_view_change: -10.0,
             sort_col: SortCol::Name,
             sort_asc: true,
@@ -167,7 +179,7 @@ impl PortableApp {
             focus_search: false,
             selected_id: None,
             selected_store: None,
-            use_quarantine: true,
+            use_quarantine: saved.use_quarantine,
             busy_label: None,
             status_line: String::new(),
             worker_rx: None,
@@ -176,7 +188,9 @@ impl PortableApp {
             leftover_tab: LeftoverTab::Files,
             last_cleanup: None,
             confirm: None,
+            closing_modal: None,
             show_about: false,
+            saved_settings: saved,
         };
         app.rebuild_row_cache();
         app.spawn_icon_loader();
@@ -300,6 +314,8 @@ impl PortableApp {
     fn spawn_update_check(&mut self) {
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
+        self.checking_updates = true;
+        self.update_check_started = Some(std::time::Instant::now());
         thread::spawn(move || {
             let status = check_latest_release();
             let _ = tx.send(status);
@@ -519,10 +535,40 @@ impl PortableApp {
         }
 
         if let Some(rx) = &self.update_rx {
-            if let Ok(st) = rx.try_recv() {
-                self.update_status = st;
-                self.update_rx = None;
-                ctx.request_repaint();
+            match rx.try_recv() {
+                Ok(st) => {
+                    self.update_status = st;
+                    self.checking_updates = false;
+                    self.update_check_started = None;
+                    self.update_rx = None;
+                    if self.status_line == "Checking for updates..." {
+                        self.status_line.clear();
+                    }
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.checking_updates = false;
+                    self.update_check_started = None;
+                    self.update_rx = None;
+                    if self.status_line == "Checking for updates..." {
+                        self.status_line.clear();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(started) = self.update_check_started {
+                        if started.elapsed() >= std::time::Duration::from_secs(10) {
+                            self.checking_updates = false;
+                            self.update_check_started = None;
+                            self.update_rx = None;
+                            if self.status_line == "Checking for updates..." {
+                                self.status_line.clear();
+                            }
+                            ctx.request_repaint();
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                    }
+                }
             }
         }
 
@@ -622,12 +668,12 @@ impl eframe::App for PortableApp {
         });
 
         egui::TopBottomPanel::top("portable_menu")
-            .exact_height(26.0)
+            .exact_height(30.0)
             .show_separator_line(false)
             .frame(
                 egui::Frame::new()
                     .fill(BG_CHROME)
-                    .inner_margin(Margin::symmetric(6, 0)),
+                    .inner_margin(Margin::symmetric(8, 0)),
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
@@ -823,11 +869,10 @@ impl eframe::App for PortableApp {
                     ui.menu_button("Help", |ui| {
                         if ui.button("Check for Updates").clicked() {
                             self.spawn_update_check();
-                            self.status_line = "Checking for updates...".to_string();
                             ui.close_menu();
                         }
                         if ui.button("GitHub Repository").clicked() {
-                            open_url("https://github.com/waybetterui/unsnail");
+                            open_url("https://github.com/futurist4/unsnail");
                             ui.close_menu();
                         }
                         ui.separator();
@@ -839,6 +884,7 @@ impl eframe::App for PortableApp {
                     });
                     if self.report.is_none() {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
                             let (btn_rect, resp) =
                                 ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                             let resp = resp
@@ -847,17 +893,22 @@ impl eframe::App for PortableApp {
                             let hov_t = ease_out_cubic(ctx.animate_bool_with_time(
                                 egui::Id::new("p_lens_hov"),
                                 resp.hovered(),
-                                ANIM_FAST,
+                                anim_time(ANIM_FAST),
                             ));
-                            let act_t = ease_out_cubic(ctx.animate_bool_with_time(
-                                egui::Id::new("p_lens_act"),
+                            let raw_search_t = ctx.animate_bool_with_time(
+                                egui::Id::new("p_search_open"),
                                 self.search_open,
-                                0.16,
-                            ));
+                                anim_time(ANIM_MED),
+                            );
+                            let search_t = if self.search_open {
+                                ease_out_cubic(raw_search_t)
+                            } else {
+                                ease_in_out_cubic(raw_search_t)
+                            };
                             let fill = lerp_color(
                                 lerp_color(Color32::TRANSPARENT, BG_HOVER, hov_t),
                                 BG_SELECTED,
-                                act_t,
+                                search_t,
                             );
                             if fill.a() > 2 {
                                 ui.painter().rect_filled(btn_rect, CornerRadius::same(4), fill);
@@ -865,11 +916,12 @@ impl eframe::App for PortableApp {
                             let stroke_col = lerp_color(
                                 lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, hov_t),
                                 ACCENT_BLUE,
-                                act_t,
+                                search_t,
                             );
-                            let scale = 1.0 + 0.08 * act_t;
+                            let scale = 1.0 + 0.06 * search_t;
                             let c = Pos2::new(btn_rect.center().x - 1.5, btn_rect.center().y - 1.5);
-                            ui.painter().circle_stroke(c, 4.2 * scale, Stroke::new(1.5_f32, stroke_col));
+                            ui.painter()
+                                .circle_stroke(c, 4.2 * scale, Stroke::new(1.5_f32, stroke_col));
                             ui.painter().line_segment(
                                 [
                                     Pos2::new(c.x + 3.0 * scale, c.y + 3.0 * scale),
@@ -887,77 +939,125 @@ impl eframe::App for PortableApp {
                                     self.store_cache_dirty = true;
                                 }
                             }
+
+                            if search_t > 0.004 {
+                                let target_w = 204.0_f32;
+                                let pill_w = (target_w * search_t).max(1.0);
+                                let pill_h = 22.0_f32;
+                                let (pill_rect, _) =
+                                    ui.allocate_exact_size(Vec2::new(pill_w, pill_h), Sense::hover());
+                                let edit_id = egui::Id::new("p_inline_search_input");
+                                let has_focus = ctx.memory(|m| m.has_focus(edit_id));
+                                let focus_t = ctx.animate_bool_with_time(
+                                    egui::Id::new("p_search_foc"),
+                                    has_focus && self.search_open,
+                                    anim_time(ANIM_FAST),
+                                );
+                                let border_c = lerp_color(BORDER_CONTROL, ACCENT_BLUE, focus_t);
+                                let alpha_scale = search_t.clamp(0.0, 1.0);
+                                let bg_c = Color32::from_rgba_unmultiplied(
+                                    BG_INPUT.r(),
+                                    BG_INPUT.g(),
+                                    BG_INPUT.b(),
+                                    (255.0 * alpha_scale).round() as u8,
+                                );
+                                let stroke_c = Color32::from_rgba_unmultiplied(
+                                    border_c.r(),
+                                    border_c.g(),
+                                    border_c.b(),
+                                    (255.0 * alpha_scale).round() as u8,
+                                );
+                                ui.painter().rect(
+                                    pill_rect,
+                                    CornerRadius::same(4),
+                                    bg_c,
+                                    Stroke::new(1.0_f32, stroke_c),
+                                    egui::StrokeKind::Inside,
+                                );
+
+                                let has_text = !self.search.is_empty();
+                                let clear_reserve = if has_text { 20.0 } else { 4.0 };
+                                let fixed_inner = Rect::from_min_size(
+                                    Pos2::new(pill_rect.left() + 7.0, pill_rect.top()),
+                                    Vec2::new(target_w - 7.0 - clear_reserve, pill_h),
+                                );
+                                let mut child = ui.new_child(
+                                    egui::UiBuilder::new()
+                                        .max_rect(fixed_inner)
+                                        .layout(Layout::left_to_right(Align::Center)),
+                                );
+                                child.set_clip_rect(pill_rect.shrink(1.0));
+                                child.set_opacity(alpha_scale);
+                                let edit = egui::TextEdit::singleline(&mut self.search)
+                                    .id(edit_id)
+                                    .frame(false)
+                                    .hint_text("Search programs...")
+                                    .font(FontId::proportional(12.0))
+                                    .desired_width(fixed_inner.width())
+                                    .margin(Margin::symmetric(0, 3));
+                                let edit_resp = child.add(edit);
+                                if edit_resp.changed() {
+                                    self.cache_dirty = true;
+                                    self.store_cache_dirty = true;
+                                }
+                                if self.focus_search && self.search_open && search_t > 0.05 {
+                                    edit_resp.request_focus();
+                                    self.focus_search = false;
+                                } else if !self.search_open && edit_resp.has_focus() {
+                                    edit_resp.surrender_focus();
+                                }
+
+                                if has_text && pill_w > 36.0 {
+                                    let x_rect = Rect::from_center_size(
+                                        Pos2::new(pill_rect.right() - 11.0, pill_rect.center().y),
+                                        Vec2::splat(16.0),
+                                    );
+                                    if pill_rect.contains(x_rect.center()) {
+                                        let x_resp = ui
+                                            .interact(
+                                                x_rect,
+                                                egui::Id::new("p_search_clear_x"),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(CursorIcon::PointingHand)
+                                            .on_hover_text("Clear");
+                                        let x_hov = ctx.animate_bool_with_time(
+                                            egui::Id::new("p_search_xhov"),
+                                            x_resp.hovered(),
+                                            anim_time(ANIM_FAST),
+                                        );
+                                        if x_hov > 0.01 {
+                                            ui.painter().circle_filled(
+                                                x_rect.center(),
+                                                7.0,
+                                                lerp_color(Color32::TRANSPARENT, BG_HOVER, x_hov),
+                                            );
+                                        }
+                                        let xc = lerp_color(TEXT_MUTED, TEXT_PRIMARY, x_hov);
+                                        let c = x_rect.center();
+                                        let r = 3.2;
+                                        ui.painter().line_segment(
+                                            [Pos2::new(c.x - r, c.y - r), Pos2::new(c.x + r, c.y + r)],
+                                            Stroke::new(1.4_f32, xc),
+                                        );
+                                        ui.painter().line_segment(
+                                            [Pos2::new(c.x + r, c.y - r), Pos2::new(c.x - r, c.y + r)],
+                                            Stroke::new(1.4_f32, xc),
+                                        );
+                                        if x_resp.clicked() {
+                                            self.search.clear();
+                                            self.cache_dirty = true;
+                                            self.store_cache_dirty = true;
+                                            self.focus_search = true;
+                                        }
+                                    }
+                                }
+                            }
                         });
                     }
                     });
                 });
             });
-
-        let search_t = ease_out_cubic(ctx.animate_bool_with_time(
-            egui::Id::new("p_search_open"),
-            self.search_open && self.report.is_none(),
-            0.22,
-        ));
-        if search_t > 0.0 && search_t < 1.0 {
-            ctx.request_repaint();
-        }
-        if search_t > 0.01 {
-            let panel_h = (40.0 * search_t).max(1.0);
-            let pad_v = (7.0 * search_t).round() as i8;
-            egui::TopBottomPanel::top("portable_search")
-                .exact_height(panel_h)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::new()
-                        .fill(BG_CHROME)
-                        .inner_margin(Margin::symmetric(10, pad_v)),
-                )
-                .show(ctx, |ui| {
-                    ui.set_opacity(search_t);
-                    ui.set_clip_rect(ui.max_rect().expand2(Vec2::new(10.0, pad_v as f32)));
-                    let rect = ui.max_rect();
-                    ui.painter().hline(
-                        ctx.screen_rect().x_range(),
-                        rect.bottom() + pad_v as f32,
-                        Stroke::new(1.0_f32, BORDER_GRID),
-                    );
-                    if search_t > 0.08 {
-                        let slide_y = (1.0 - search_t) * -4.0;
-                        if slide_y.abs() > 0.1 {
-                            ui.add_space(slide_y);
-                        }
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.spacing_mut().interact_size.y = 26.0;
-                            ui.spacing_mut().button_padding = Vec2::new(10.0, 0.0);
-                            let edit = egui::TextEdit::singleline(&mut self.search)
-                                .hint_text("Search programs...")
-                                .min_size(Vec2::new(210.0, 26.0))
-                                .vertical_align(Align::Center)
-                                .margin(Margin::symmetric(8, 4));
-                            let resp = ui.add_sized([210.0, 26.0], edit);
-                            if resp.changed() {
-                                self.cache_dirty = true;
-                                self.store_cache_dirty = true;
-                            }
-                            if self.focus_search {
-                                resp.request_focus();
-                                self.focus_search = false;
-                            }
-                            if !self.search.is_empty()
-                                && ui
-                                    .add(toolbar_button("Clear").min_size(Vec2::new(58.0, 26.0)))
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .clicked()
-                            {
-                                self.search.clear();
-                                self.cache_dirty = true;
-                                self.store_cache_dirty = true;
-                            }
-                        });
-                    }
-                });
-        }
 
         egui::TopBottomPanel::bottom("portable_bottom")
             .show_separator_line(false)
@@ -1014,18 +1114,33 @@ impl eframe::App for PortableApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let UpdateStatus::Available { version, url } = &self.update_status {
-                            let url_clone = url.clone();
-                            if ui
-                                .link(
-                                    RichText::new(format!("Update v{version}"))
-                                        .size(11.5)
-                                        .color(ACCENT_BLUE),
-                                )
-                                .on_hover_cursor(CursorIcon::PointingHand)
-                                .clicked()
-                            {
-                                open_url(&url_clone);
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        if self.checking_updates {
+                            ui.label(
+                                RichText::new("Checking for updates...")
+                                    .size(11.0)
+                                    .color(TEXT_SECONDARY),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(TEXT_MUTED),
+                            );
+                            if let UpdateStatus::Available { version, url } = &self.update_status {
+                                let url_clone = url.clone();
+                                if ui
+                                    .link(
+                                        RichText::new(format!("Update v{version}"))
+                                            .size(11.0)
+                                            .color(ACCENT_BLUE),
+                                    )
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .clicked()
+                                {
+                                    open_url(&url_clone);
+                                }
                             }
                         }
                     });
@@ -1035,18 +1150,20 @@ impl eframe::App for PortableApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_GRID).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
-                let now = ctx.input(|i| i.time);
-                let elapsed = (now - self.last_view_change).clamp(0.0, ANIM_VIEW);
-                let view_t = (elapsed / ANIM_VIEW) as f32;
-                let eased = ease_out_cubic(view_t);
-                if view_t < 1.0 {
-                    ctx.request_repaint();
+                if !prefers_reduced_motion() {
+                    let now = ctx.input(|i| i.time);
+                    let elapsed = (now - self.last_view_change).clamp(0.0, ANIM_VIEW);
+                    let view_t = (elapsed / ANIM_VIEW) as f32;
+                    let eased = ease_out_cubic(view_t);
+                    if view_t < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    let slide_y = (1.0 - eased) * 5.0;
+                    if slide_y > 0.05 {
+                        ui.add_space(slide_y);
+                    }
+                    ui.set_opacity(0.25 + 0.75 * eased);
                 }
-                let slide_y = (1.0 - eased) * 5.0;
-                if slide_y > 0.05 {
-                    ui.add_space(slide_y);
-                }
-                ui.set_opacity(0.25 + 0.75 * eased);
 
                 if self.report.is_some() {
                     self.render_leftovers(ui);
@@ -1059,6 +1176,13 @@ impl eframe::App for PortableApp {
             });
 
         self.render_confirm_modal(ctx);
+        if self.saved_settings.use_quarantine != self.use_quarantine
+            || self.saved_settings.portable_store_tab != (self.tab == PortableTab::StoreApps)
+        {
+            self.saved_settings.use_quarantine = self.use_quarantine;
+            self.saved_settings.portable_store_tab = self.tab == PortableTab::StoreApps;
+            save_settings(&self.saved_settings);
+        }
         if self.show_about {
             let mut open = true;
             egui::Window::new("About UnSnail Portable")
@@ -1093,7 +1217,7 @@ impl eframe::App for PortableApp {
                         });
                     });
                     ui.add_space(10.0);
-                    ui.label(RichText::new("Created by waybetterui").size(11.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("Created by futurista").size(11.5).color(TEXT_MUTED));
                 });
             if !open {
                 self.show_about = false;
@@ -1167,7 +1291,7 @@ impl PortableApp {
         let mut next_sel = self.selected_id.clone();
         let mut trigger: Option<ConfirmKind> = None;
 
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("portable_desktop_scroll")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1181,22 +1305,30 @@ impl PortableApp {
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
 
-                    let bg = if is_sel {
-                        BG_SELECTED
-                    } else if resp.hovered() {
-                        BG_HOVER
-                    } else if rc.is_recent {
+                    let base_bg = if rc.is_recent {
                         BG_RECENT
                     } else if row_i % 2 == 1 {
                         BG_ROW_ALT
                     } else {
                         BG_GRID
                     };
+                    let hov_t = ui.ctx().animate_bool_with_time(
+                        ui.id().with(("pd_hov", &app.id)),
+                        resp.hovered() && !is_sel,
+                        anim_time(ANIM_FAST),
+                    );
+                    let sel_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+                        ui.id().with(("pd_sel", &app.id)),
+                        is_sel,
+                        anim_time(ANIM_FAST),
+                    ));
+                    let bg = lerp_color(lerp_color(base_bg, BG_HOVER, hov_t), BG_SELECTED, sel_t);
                     ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-                    if is_sel {
+                    if sel_t > 0.02 {
+                        let bar_h = (rect.height() - 4.0) * sel_t;
                         let bar = Rect::from_center_size(
                             Pos2::new(rect.left() + 1.5, rect.center().y),
-                            Vec2::new(2.5, rect.height() - 4.0),
+                            Vec2::new(2.5, bar_h),
                         );
                         ui.painter().rect_filled(bar, CornerRadius::same(1), ACCENT_BLUE);
                     }
@@ -1305,6 +1437,7 @@ impl PortableApp {
                     });
                 }
             });
+        paint_glow_scrollbar(ui, &scroll_out, true);
 
         self.selected_id = next_sel;
         if let Some(c) = trigger {
@@ -1359,7 +1492,7 @@ impl PortableApp {
         let mut next_sel = self.selected_store.clone();
         let mut trigger: Option<ConfirmKind> = None;
 
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("portable_store_scroll")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1371,20 +1504,24 @@ impl PortableApp {
                     let is_sel = next_sel.as_deref() == Some(app.full_name.as_str());
                     let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 22.0), Sense::click());
                     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-                    let bg = if is_sel {
-                        BG_SELECTED
-                    } else if resp.hovered() {
-                        BG_HOVER
-                    } else if row_i % 2 == 1 {
-                        BG_ROW_ALT
-                    } else {
-                        BG_GRID
-                    };
+                    let base_bg = if row_i % 2 == 1 { BG_ROW_ALT } else { BG_GRID };
+                    let hov_t = ui.ctx().animate_bool_with_time(
+                        ui.id().with(("ps_hov", &app.full_name)),
+                        resp.hovered() && !is_sel,
+                        anim_time(ANIM_FAST),
+                    );
+                    let sel_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
+                        ui.id().with(("ps_sel", &app.full_name)),
+                        is_sel,
+                        anim_time(ANIM_FAST),
+                    ));
+                    let bg = lerp_color(lerp_color(base_bg, BG_HOVER, hov_t), BG_SELECTED, sel_t);
                     ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
-                    if is_sel {
+                    if sel_t > 0.02 {
+                        let bar_h = (rect.height() - 4.0) * sel_t;
                         let bar = Rect::from_center_size(
                             Pos2::new(rect.left() + 1.5, rect.center().y),
-                            Vec2::new(2.5, rect.height() - 4.0),
+                            Vec2::new(2.5, bar_h),
                         );
                         ui.painter().rect_filled(bar, CornerRadius::same(1), ACCENT_BLUE);
                     }
@@ -1452,6 +1589,7 @@ impl PortableApp {
                     });
                 }
             });
+        paint_glow_scrollbar(ui, &scroll_out, true);
 
         self.selected_store = next_sel;
         if let Some(c) = trigger {
@@ -1548,7 +1686,7 @@ impl PortableApp {
                 });
         }
 
-        egui::ScrollArea::vertical()
+        let lo_out = egui::ScrollArea::vertical()
             .id_salt("p_lo_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -1602,6 +1740,7 @@ impl PortableApp {
                     }
                 }
             });
+        paint_glow_scrollbar(ui, &lo_out, false);
 
         if go_back {
             self.report = None;
@@ -1616,64 +1755,90 @@ impl PortableApp {
 
     fn render_confirm_modal(&mut self, ctx: &egui::Context) {
         let is_open = self.confirm.is_some();
-        let scrim_t = ctx.animate_bool_with_time(egui::Id::new("p_modal_scrim"), is_open, ANIM_MED);
-        if !is_open {
+        let scrim_t = ctx.animate_bool_with_time(
+            egui::Id::new("p_modal_scrim"),
+            is_open,
+            anim_time(ANIM_SLOW),
+        );
+        if let Some(kind) = &self.confirm {
+            let snap = match kind {
+                ConfirmKind::UninstallDesktop(a) => (
+                    format!("Uninstall {}?", a.name),
+                    "Runs the built-in uninstaller and scans for leftover files and registry entries."
+                        .to_string(),
+                    "Uninstall",
+                    false,
+                ),
+                ConfirmKind::ForceDesktop(a) => (
+                    format!("Force remove {}?", a.name),
+                    "Skips the built-in uninstaller and scans directly for all leftover files and registry keys."
+                        .to_string(),
+                    "Scan Leftovers",
+                    true,
+                ),
+                ConfirmKind::RemoveEntry(a) => (
+                    format!("Remove registry entry for {}?", a.name),
+                    "Deletes only the Uninstall registration entry without removing files.".to_string(),
+                    "Remove Entry",
+                    true,
+                ),
+                ConfirmKind::UninstallStore(w) => (
+                    format!("Uninstall {}?", w.display_name),
+                    "Removes the Microsoft Store package and scans for leftover data.".to_string(),
+                    "Uninstall",
+                    false,
+                ),
+                ConfirmKind::DeleteLeftovers => (
+                    "Delete selected leftovers?".to_string(),
+                    if self.use_quarantine {
+                        "Selected files will be quarantined in unsnail_data\\backups and registry keys backed up."
+                            .to_string()
+                    } else {
+                        "Selected files and registry entries will be permanently removed.".to_string()
+                    },
+                    "Delete",
+                    true,
+                ),
+            };
+            self.closing_modal = Some(snap);
+        }
+        if scrim_t <= 0.005 {
+            if !is_open {
+                self.closing_modal = None;
+            }
             return;
         }
+        let Some((title, body, btn_label, is_danger)) = self.closing_modal.clone() else {
+            return;
+        };
+
+        let eased = if is_open {
+            ease_out_cubic(scrim_t)
+        } else {
+            ease_in_out_cubic(scrim_t)
+        };
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("p_scrim"))
             .order(egui::Order::Middle)
             .fixed_pos(screen.min)
+            .interactable(is_open)
             .show(ctx, |ui| {
-                let (_, _) = ui.allocate_exact_size(screen.size(), Sense::click());
+                let (_, _) = ui.allocate_exact_size(
+                    screen.size(),
+                    if is_open { Sense::click() } else { Sense::hover() },
+                );
                 ui.painter().rect_filled(
                     screen,
                     CornerRadius::ZERO,
-                    Color32::from_black_alpha((150.0 * scrim_t) as u8),
+                    Color32::from_black_alpha((150.0 * eased) as u8),
                 );
             });
 
-        let (title, body, btn_label, is_danger) = match self.confirm.as_ref().unwrap() {
-            ConfirmKind::UninstallDesktop(a) => (
-                format!("Uninstall {}?", a.name),
-                "Runs the built-in uninstaller and scans for leftover files and registry entries."
-                    .to_string(),
-                "Uninstall",
-                false,
-            ),
-            ConfirmKind::ForceDesktop(a) => (
-                format!("Force remove {}?", a.name),
-                "Skips the built-in uninstaller and scans directly for all leftover files and registry keys."
-                    .to_string(),
-                "Scan Leftovers",
-                true,
-            ),
-            ConfirmKind::RemoveEntry(a) => (
-                format!("Remove registry entry for {}?", a.name),
-                "Deletes only the Uninstall registration entry without removing files.".to_string(),
-                "Remove Entry",
-                true,
-            ),
-            ConfirmKind::UninstallStore(w) => (
-                format!("Uninstall {}?", w.display_name),
-                "Removes the Microsoft Store package and scans for leftover data.".to_string(),
-                "Uninstall",
-                false,
-            ),
-            ConfirmKind::DeleteLeftovers => (
-                "Delete selected leftovers?".to_string(),
-                if self.use_quarantine {
-                    "Selected files will be quarantined in unsnail_data\\backups and registry keys backed up."
-                        .to_string()
-                } else {
-                    "Selected files and registry entries will be permanently removed.".to_string()
-                },
-                "Delete",
-                true,
-            ),
+        let offset_y = if prefers_reduced_motion() {
+            0.0
+        } else {
+            (1.0 - eased) * 10.0
         };
-
-        let offset_y = (1.0 - ease_out_cubic(scrim_t)) * 10.0;
         let mut cancel = false;
         let mut proceed = false;
 
@@ -1681,10 +1846,11 @@ impl PortableApp {
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
+            .interactable(is_open)
             .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, offset_y))
             .fixed_size(Vec2::new(400.0, 145.0))
             .show(ctx, |ui| {
-                ui.set_opacity(ease_out_cubic(scrim_t));
+                ui.set_opacity(eased);
                 ui.add_space(6.0);
                 ui.label(RichText::new(title).size(13.5).strong().color(TEXT_PRIMARY));
                 ui.add_space(6.0);
@@ -1696,11 +1862,15 @@ impl PortableApp {
                     } else {
                         primary_button(btn_label)
                     };
-                    if ui.add(b).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                    if ui
+                        .add_enabled(is_open, b)
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .clicked()
+                    {
                         proceed = true;
                     }
                     if ui
-                        .add(toolbar_button("Cancel"))
+                        .add_enabled(is_open, toolbar_button("Cancel"))
                         .on_hover_cursor(CursorIcon::PointingHand)
                         .clicked()
                     {
@@ -1895,7 +2065,7 @@ fn export_apps_html(apps: &[InstalledApp]) -> Result<std::path::PathBuf, String>
     }
 
     html.push_str(&format!(
-        "</tbody></table></div><div class=\"snail-stage\" id=\"snailStage\" aria-hidden=\"true\"><div class=\"snail-trail\" id=\"snailTrail\"></div><div class=\"snail-wrap\" id=\"snail\" title=\"Click to boost\"><svg class=\"snail-svg\" viewBox=\"0 0 64 36\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g class=\"snail-body\"><path d=\"M7 31C11 32 45 32 51 29.5C55 27.8 55.5 23 51.5 21.5C47.5 20 44.5 22.5 41 24.5C34 28.5 14 27 7 31Z\" fill=\"#a78bfa\"/><circle cx=\"49.5\" cy=\"24.5\" r=\"1.2\" fill=\"#141416\"/></g><g class=\"snail-ant\"><path d=\"M49 21.5L53.5 14.5\" stroke=\"#a78bfa\" stroke-width=\"1.8\" stroke-linecap=\"round\"/><circle cx=\"54\" cy=\"13.8\" r=\"1.7\" fill=\"#c4b5fd\"/><path d=\"M51.5 22.5L57 17.5\" stroke=\"#a78bfa\" stroke-width=\"1.6\" stroke-linecap=\"round\"/><circle cx=\"57.5\" cy=\"17\" r=\"1.4\" fill=\"#c4b5fd\"/></g><g class=\"snail-shell\"><circle cx=\"27\" cy=\"18\" r=\"12.5\" fill=\"#7c3aed\" stroke=\"#c4b5fd\" stroke-width=\"1.6\"/><path d=\"M27 18C27 15.2 29.5 13.5 31.8 14.8C34.2 16.2 34 20.2 31.2 22.2C27.8 24.6 22.4 23.2 20.6 19C18.6 14.4 21.6 9.5 26.8 9.2\" stroke=\"#ede9fe\" stroke-width=\"1.8\" stroke-linecap=\"round\"/></g></svg></div></div><footer><span>Generated by UnSnail v{version}</span><span>Created by <a href=\"https://github.com/waybetterui/unsnail\" target=\"_blank\" rel=\"noopener noreferrer\">waybetterui</a></span></footer></div><script>const q=document.getElementById('q'),tb=document.querySelector('#t tbody'),sh=document.getElementById('shown'),rows=[...tb.rows],ths=[...document.querySelectorAll('#t thead th')];q.addEventListener('input',()=>{{const v=q.value.trim().toLowerCase();let n=0;for(const r of rows){{const m=!v||r.textContent.toLowerCase().includes(v);r.style.display=m?'':'none';if(m)n++;}}sh.textContent=n+' of '+rows.length+' programs';}});let sc=0,sa=true;ths.forEach(th=>th.addEventListener('click',()=>{{const c=+th.dataset.col,tp=th.dataset.type;sa=sc===c?!sa:tp==='str';sc=c;ths.forEach(x=>x.classList.remove('asc','desc'));th.classList.add(sa?'asc':'desc');rows.sort((a,b)=>{{const av=a.cells[c].dataset.v??a.cells[c].textContent.trim().toLowerCase(),bv=b.cells[c].dataset.v??b.cells[c].textContent.trim().toLowerCase();const d=tp==='num'?(+av)-(+bv):av.localeCompare(bv);return sa?d:-d;}});rows.forEach(r=>tb.appendChild(r));}}));(()=>{{const stage=document.getElementById('snailStage'),el=document.getElementById('snail'),trail=document.getElementById('snailTrail');if(!stage||!el||matchMedia('(prefers-reduced-motion:reduce)').matches)return;let x=-48,speed=28,boost=0,paused=false,last=performance.now();el.addEventListener('mouseenter',()=>{{paused=true;el.classList.add('paused');}});el.addEventListener('mouseleave',()=>{{paused=false;el.classList.remove('paused');}});el.addEventListener('click',()=>{{boost=140;}});function tick(now){{const dt=Math.min((now-last)/1000,.05);last=now;if(!paused){{boost=Math.max(0,boost-180*dt);x+=(speed+boost)*dt;const maxX=stage.clientWidth+12;if(x>maxX)x=-48;el.style.transform='translate3d('+x.toFixed(2)+'px,0,0)';trail.style.width=Math.max(0,x+12).toFixed(1)+'px';}}requestAnimationFrame(tick);}}requestAnimationFrame(tick);}})();</script></body></html>"
+        "</tbody></table></div><div class=\"snail-stage\" id=\"snailStage\" aria-hidden=\"true\"><div class=\"snail-trail\" id=\"snailTrail\"></div><div class=\"snail-wrap\" id=\"snail\" title=\"Click to boost\"><svg class=\"snail-svg\" viewBox=\"0 0 64 36\" fill=\"none\" xmlns=\"http://www.w3.org/2000/svg\"><g class=\"snail-body\"><path d=\"M7 31C11 32 45 32 51 29.5C55 27.8 55.5 23 51.5 21.5C47.5 20 44.5 22.5 41 24.5C34 28.5 14 27 7 31Z\" fill=\"#a78bfa\"/><circle cx=\"49.5\" cy=\"24.5\" r=\"1.2\" fill=\"#141416\"/></g><g class=\"snail-ant\"><path d=\"M49 21.5L53.5 14.5\" stroke=\"#a78bfa\" stroke-width=\"1.8\" stroke-linecap=\"round\"/><circle cx=\"54\" cy=\"13.8\" r=\"1.7\" fill=\"#c4b5fd\"/><path d=\"M51.5 22.5L57 17.5\" stroke=\"#a78bfa\" stroke-width=\"1.6\" stroke-linecap=\"round\"/><circle cx=\"57.5\" cy=\"17\" r=\"1.4\" fill=\"#c4b5fd\"/></g><g class=\"snail-shell\"><circle cx=\"27\" cy=\"18\" r=\"12.5\" fill=\"#7c3aed\" stroke=\"#c4b5fd\" stroke-width=\"1.6\"/><path d=\"M27 18C27 15.2 29.5 13.5 31.8 14.8C34.2 16.2 34 20.2 31.2 22.2C27.8 24.6 22.4 23.2 20.6 19C18.6 14.4 21.6 9.5 26.8 9.2\" stroke=\"#ede9fe\" stroke-width=\"1.8\" stroke-linecap=\"round\"/></g></svg></div></div><footer><span>Generated by UnSnail v{version}</span><span>Created by <a href=\"https://github.com/futurist4/unsnail\" target=\"_blank\" rel=\"noopener noreferrer\">futurista</a></span></footer></div><script>const q=document.getElementById('q'),tb=document.querySelector('#t tbody'),sh=document.getElementById('shown'),rows=[...tb.rows],ths=[...document.querySelectorAll('#t thead th')];q.addEventListener('input',()=>{{const v=q.value.trim().toLowerCase();let n=0;for(const r of rows){{const m=!v||r.textContent.toLowerCase().includes(v);r.style.display=m?'':'none';if(m)n++;}}sh.textContent=n+' of '+rows.length+' programs';}});let sc=0,sa=true;ths.forEach(th=>th.addEventListener('click',()=>{{const c=+th.dataset.col,tp=th.dataset.type;sa=sc===c?!sa:tp==='str';sc=c;ths.forEach(x=>x.classList.remove('asc','desc'));th.classList.add(sa?'asc':'desc');rows.sort((a,b)=>{{const av=a.cells[c].dataset.v??a.cells[c].textContent.trim().toLowerCase(),bv=b.cells[c].dataset.v??b.cells[c].textContent.trim().toLowerCase();const d=tp==='num'?(+av)-(+bv):av.localeCompare(bv);return sa?d:-d;}});rows.forEach(r=>tb.appendChild(r));}}));(()=>{{const stage=document.getElementById('snailStage'),el=document.getElementById('snail'),trail=document.getElementById('snailTrail');if(!stage||!el||matchMedia('(prefers-reduced-motion:reduce)').matches)return;let x=-48,speed=28,boost=0,paused=false,last=performance.now();el.addEventListener('mouseenter',()=>{{paused=true;el.classList.add('paused');}});el.addEventListener('mouseleave',()=>{{paused=false;el.classList.remove('paused');}});el.addEventListener('click',()=>{{boost=140;}});function tick(now){{const dt=Math.min((now-last)/1000,.05);last=now;if(!paused){{boost=Math.max(0,boost-180*dt);x+=(speed+boost)*dt;const maxX=stage.clientWidth+12;if(x>maxX)x=-48;el.style.transform='translate3d('+x.toFixed(2)+'px,0,0)';trail.style.width=Math.max(0,x+12).toFixed(1)+'px';}}requestAnimationFrame(tick);}}requestAnimationFrame(tick);}})();</script></body></html>"
     ));
 
     std::fs::write(&out_path, html).map_err(|e| format!("Failed to write HTML export: {e}"))?;
@@ -1903,7 +2073,7 @@ fn export_apps_html(apps: &[InstalledApp]) -> Result<std::path::PathBuf, String>
 }
 
 fn check_latest_release() -> UpdateStatus {
-    let Some(bytes) = http_get_https("api.github.com", "/repos/waybetterui/unsnail/releases/latest")
+    let Some(bytes) = http_get_https("api.github.com", "/repos/futurist4/unsnail/releases/latest")
     else {
         return UpdateStatus::Idle;
     };
@@ -1916,7 +2086,7 @@ fn check_latest_release() -> UpdateStatus {
     let url = val
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/waybetterui/unsnail/releases/latest");
+        .unwrap_or("https://github.com/futurist4/unsnail/releases/latest");
     let latest = tag.trim().trim_start_matches('v');
     let current = env!("CARGO_PKG_VERSION");
     if is_newer_version(latest, current) {
@@ -1942,6 +2112,10 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 }
 
 fn main() -> eframe::Result<()> {
+    let preload = thread::spawn(enumerate_installed_apps);
+    play_startup_logo_splash();
+    let preloaded_apps = preload.join().unwrap_or_else(|_| enumerate_installed_apps());
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("UnSnail Portable")
         .with_inner_size([560.0, 560.0])
@@ -1961,7 +2135,7 @@ fn main() -> eframe::Result<()> {
     if let Err(e) = eframe::run_native(
         "UnSnail Portable",
         options,
-        Box::new(|cc| Ok(Box::new(PortableApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(PortableApp::new(cc, preloaded_apps)))),
     ) {
         show_fatal_error(&format!("Failed to start UnSnail Portable: {e}"));
         return Err(e);

@@ -14,7 +14,8 @@ use apps::{
 };
 use cleaner::{
     backups_root_dir, create_system_restore_point, execute_cleanup, is_elevated, is_portable_mode,
-    relaunch_as_admin, remove_uninstall_entry, terminate_app_processes, CleanupResult,
+    load_settings, relaunch_as_admin, remove_uninstall_entry, save_settings, terminate_app_processes,
+    AppSettings, CleanupResult,
 };
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Margin, Pos2,
@@ -35,12 +36,15 @@ use std::sync::Arc;
 use std::thread;
 use tray::TrayHandle;
 use theme::{
-    apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_out_cubic,
-    ensure_smooth_drag_hook, fluent_checkbox, group_frame, http_get_https, lerp_color,
-    load_logo_texture, load_window_icon, open_external_url, primary_button, segmented_control,
-    setting_toggle_row, show_fatal_error, toolbar_button, ACCENT_BLUE, ACCENT_SUCCESS,
-    ACCENT_WARNING, ANIM_FAST, ANIM_MED, ANIM_VIEW, BG_CHROME, BG_GRID, BG_HEADER, BG_HOVER,
-    BG_ROW_ALT, BG_SELECTED, BORDER_CONTROL, BORDER_GRID, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    anim_time, apply_enterprise_dark_theme, danger_button, default_wgpu_options, ease_in_out_cubic,
+    ease_out_cubic, ensure_smooth_drag_hook, fluent_checkbox, group_frame, http_get_https,
+    lerp_color, load_logo_texture, load_window_icon, open_external_url, prefers_reduced_motion,
+    primary_button, segmented_control, setting_toggle_row, settings_action_row,
+    settings_card_frame, settings_hairline, settings_section_header, show_fatal_error,
+    toolbar_button, paint_glow_scrollbar, play_startup_logo_splash, ACCENT_BLUE, ACCENT_SUCCESS,
+    ACCENT_WARNING, ANIM_FAST, ANIM_MED, ANIM_SLOW, ANIM_VIEW, BG_CHROME, BG_GRID, BG_HEADER,
+    BG_HOVER, BG_ROW_ALT, BG_SELECTED, BORDER_CONTROL, BORDER_GRID, SETTINGS_COL_MAX_W, SPACE_LG,
+    SPACE_MD, SPACE_SM, SPACE_XL, SPACE_2XL, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
 
 enum WorkerMsg {
@@ -104,6 +108,7 @@ enum ConfidenceFilter {
     HighAndMedium,
 }
 
+#[derive(Clone)]
 enum ConfirmAction {
     Uninstall(InstalledApp),
     UninstallWindowsApp(WindowsStoreApp),
@@ -141,6 +146,7 @@ struct RevoApp {
     win_apps_rx: Option<Receiver<Vec<WindowsStoreApp>>>,
     update_rx: Option<Receiver<UpdateState>>,
     update_state: UpdateState,
+    update_check_started: Option<std::time::Instant>,
     update_banner_dismissed: bool,
     apps: Vec<InstalledApp>,
     win_apps: Vec<WindowsStoreApp>,
@@ -175,20 +181,25 @@ struct RevoApp {
     report: Option<ScanReport>,
     last_cleanup: Option<CleanupResult>,
     confirm_action: Option<ConfirmAction>,
+    closing_confirm: Option<ConfirmAction>,
     focus_search_requested: bool,
     minimize_to_tray: bool,
+    last_saved_settings: AppSettings,
     force_quit: Arc<AtomicBool>,
     _tray: TrayHandle,
+    snail_x: Option<f32>,
+    snail_boost: f32,
+    snail_last_t: Option<f64>,
 }
 
 impl RevoApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, apps: Vec<InstalledApp>) -> Self {
         apply_enterprise_dark_theme(&cc.egui_ctx);
         let logo = load_logo_texture(&cc.egui_ctx);
-        let apps = enumerate_installed_apps();
         let backups = scan_backups();
         let elevated = is_elevated();
         let portable = is_portable_mode();
+        let saved = load_settings();
         let status_line = if portable {
             "Ready (Portable mode)".to_string()
         } else {
@@ -205,6 +216,7 @@ impl RevoApp {
             win_apps_rx: None,
             update_rx: None,
             update_state: UpdateState::Checking,
+            update_check_started: None,
             update_banner_dismissed: false,
             apps,
             win_apps: Vec::new(),
@@ -216,15 +228,19 @@ impl RevoApp {
             search: String::new(),
             leftover_search: String::new(),
             selected_app_id: None,
-            view_mode: AppViewMode::Details,
+            view_mode: if saved.view_details {
+                AppViewMode::Details
+            } else {
+                AppViewMode::Icons
+            },
             sort_col: SortColumn::Name,
             sort_asc: true,
-            show_inspector: false,
-            scan_mode: ScanMode::Moderate,
-            use_quarantine: true,
-            quiet_uninstall: false,
-            kill_running_processes: true,
-            create_restore_point: false,
+            show_inspector: saved.show_inspector,
+            scan_mode: saved.scan_mode,
+            use_quarantine: saved.use_quarantine,
+            quiet_uninstall: saved.quiet_uninstall,
+            kill_running_processes: saved.kill_running_processes,
+            create_restore_point: saved.create_restore_point,
             elevated,
             portable,
             module: ActiveModule::Uninstaller,
@@ -239,10 +255,15 @@ impl RevoApp {
             report: None,
             last_cleanup: None,
             confirm_action: None,
+            closing_confirm: None,
             focus_search_requested: false,
-            minimize_to_tray: true,
+            minimize_to_tray: saved.minimize_to_tray,
+            last_saved_settings: saved,
             force_quit,
             _tray: tray,
+            snail_x: None,
+            snail_boost: 0.0,
+            snail_last_t: None,
         };
         app.spawn_icon_loader();
         app.spawn_size_loader();
@@ -346,6 +367,7 @@ impl RevoApp {
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
         self.update_state = UpdateState::Checking;
+        self.update_check_started = Some(std::time::Instant::now());
         self.update_banner_dismissed = false;
         thread::spawn(move || {
             let state = check_github_latest_release();
@@ -392,18 +414,40 @@ impl RevoApp {
     }
 
     fn poll_update_check(&mut self, ctx: &egui::Context) {
+        let mut expired = false;
         if let Some(rx) = &self.update_rx {
             match rx.try_recv() {
                 Ok(state) => {
                     self.update_state = state;
                     self.update_rx = None;
+                    self.update_check_started = None;
                     ctx.request_repaint();
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    if matches!(self.update_state, UpdateState::Checking) {
+                        self.update_state = UpdateState::Unavailable;
+                    }
                     self.update_rx = None;
+                    self.update_check_started = None;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(started) = self.update_check_started {
+                        if started.elapsed() >= std::time::Duration::from_secs(10) {
+                            expired = true;
+                        } else {
+                            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+                        }
+                    }
+                }
             }
+        }
+        if expired {
+            if matches!(self.update_state, UpdateState::Checking) {
+                self.update_state = UpdateState::Unavailable;
+            }
+            self.update_rx = None;
+            self.update_check_started = None;
+            ctx.request_repaint();
         }
     }
 
@@ -505,8 +549,31 @@ impl RevoApp {
         self.win_apps.iter().find(|a| &a.full_name == id)
     }
 
+    fn current_settings(&self) -> AppSettings {
+        AppSettings {
+            scan_mode: self.scan_mode,
+            use_quarantine: self.use_quarantine,
+            create_restore_point: self.create_restore_point,
+            kill_running_processes: self.kill_running_processes,
+            quiet_uninstall: self.quiet_uninstall,
+            show_inspector: self.show_inspector,
+            minimize_to_tray: self.minimize_to_tray,
+            view_details: self.view_mode == AppViewMode::Details,
+            portable_store_tab: self.last_saved_settings.portable_store_tab,
+        }
+    }
+
+    fn sync_settings(&mut self) {
+        let cur = self.current_settings();
+        if cur != self.last_saved_settings {
+            save_settings(&cur);
+            self.last_saved_settings = cur;
+        }
+    }
+
     fn start_custom_scan(&mut self, name: String, folder: String) {
         let mode = self.scan_mode;
+        let kill_procs = self.kill_running_processes;
         let label = if !name.trim().is_empty() {
             name.trim().to_string()
         } else {
@@ -520,6 +587,9 @@ impl RevoApp {
 
         thread::spawn(move || {
             let seeds = build_custom_seeds(&name, &folder);
+            if kill_procs {
+                let _ = terminate_app_processes(seeds.install_location.as_deref(), &seeds.exe_names);
+            }
             let report = run_deep_scan(&seeds, mode);
             let _ = tx.send(WorkerMsg::ScanDone {
                 app_name: label,
@@ -532,6 +602,7 @@ impl RevoApp {
 
     fn start_win_app_scan(&mut self, app: WindowsStoreApp, run_uninstall: bool) {
         let mode = self.scan_mode;
+        let kill_procs = self.kill_running_processes;
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.last_cleanup = None;
@@ -544,6 +615,9 @@ impl RevoApp {
 
         thread::spawn(move || {
             let seeds = build_windows_app_seeds(&app);
+            if kill_procs {
+                let _ = terminate_app_processes(seeds.install_location.as_deref(), &seeds.exe_names);
+            }
             let mut note = None;
             if run_uninstall {
                 let _ = tx.send(WorkerMsg::Progress(format!(
@@ -593,12 +667,16 @@ impl RevoApp {
 
         thread::spawn(move || {
             let app_seeds = build_app_seeds(&app);
+            let mut notes = Vec::new();
             if make_srp {
                 let _ = tx.send(WorkerMsg::Progress(format!(
                     "Creating System Restore Point before uninstalling {}...",
                     app.name
                 )));
-                let _ = create_system_restore_point(&format!("UnSnail: {}", app.name));
+                match create_system_restore_point(&format!("UnSnail: {}", app.name)) {
+                    Ok(()) => notes.push("Restore point created".to_string()),
+                    Err(_) => notes.push("Restore point skipped".to_string()),
+                }
             }
             if kill_procs {
                 let _ = terminate_app_processes(
@@ -606,7 +684,6 @@ impl RevoApp {
                     &app_seeds.exe_names,
                 );
             }
-            let mut uninstaller_note = None;
             if run_uninstaller {
                 let _ = tx.send(WorkerMsg::Progress(format!(
                     "Running built-in uninstaller for {}...",
@@ -614,7 +691,7 @@ impl RevoApp {
                 )));
                 match run_native_uninstaller(&app, quiet) {
                     Ok(code) => {
-                        uninstaller_note = Some(format!("Uninstaller exited ({code})"));
+                        notes.push(format!("Uninstaller exited ({code})"));
                     }
                     Err(e) => {
                         let _ = tx.send(WorkerMsg::Error(e));
@@ -627,6 +704,11 @@ impl RevoApp {
                 app.name
             )));
             let report = run_deep_scan(&app_seeds, mode);
+            let uninstaller_note = if notes.is_empty() {
+                None
+            } else {
+                Some(notes.join(" · "))
+            };
             let _ = tx.send(WorkerMsg::ScanDone {
                 app_name: app.name,
                 seeds: app_seeds,
@@ -895,10 +977,15 @@ impl eframe::App for RevoApp {
         let inspector_t = ctx.animate_bool_with_time(
             egui::Id::new("inspector_drawer_anim"),
             inspector_open,
-            0.16,
+            anim_time(ANIM_MED),
         );
         if inspector_t > 0.02 {
-            let drawer_w = (300.0 * ease_out_cubic(inspector_t)).max(1.0);
+            let eased_insp = if inspector_open {
+                ease_out_cubic(inspector_t)
+            } else {
+                ease_in_out_cubic(inspector_t)
+            };
+            let drawer_w = (300.0 * eased_insp).max(1.0);
             egui::SidePanel::right("details_inspector")
                 .exact_width(drawer_w)
                 .resizable(false)
@@ -909,18 +996,23 @@ impl eframe::App for RevoApp {
                         .inner_margin(Margin::same(12)),
                 )
                 .show(ctx, |ui| {
-                    if inspector_t > 0.35 {
+                    ui.set_opacity(eased_insp);
+                    if inspector_t > 0.25 {
                         self.render_inspector(ui);
                     }
                 });
         }
 
-        let now = ctx.input(|i| i.time);
-        let view_t = ((now - self.last_module_change) / ANIM_VIEW).clamp(0.0, 1.0) as f32;
-        if view_t < 1.0 {
-            ctx.request_repaint();
-        }
-        let eased_view = ease_out_cubic(view_t);
+        let eased_view = if prefers_reduced_motion() {
+            1.0
+        } else {
+            let now = ctx.input(|i| i.time);
+            let view_t = ((now - self.last_module_change) / ANIM_VIEW).clamp(0.0, 1.0) as f32;
+            if view_t < 1.0 {
+                ctx.request_repaint();
+            }
+            ease_out_cubic(view_t)
+        };
 
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG_GRID).inner_margin(Margin::ZERO))
@@ -939,6 +1031,7 @@ impl eframe::App for RevoApp {
             });
 
         self.render_confirm_modal(ctx);
+        self.sync_settings();
     }
 }
 
@@ -1017,12 +1110,12 @@ impl RevoApp {
                 let anim_x = ui.ctx().animate_value_with_time(
                     egui::Id::new("ribbon_ind_x"),
                     target_rect.left() + 4.0,
-                    ANIM_MED,
+                    anim_time(ANIM_MED),
                 );
                 let anim_w = ui.ctx().animate_value_with_time(
                     egui::Id::new("ribbon_ind_w"),
                     (target_rect.width() - 8.0).max(8.0),
-                    ANIM_MED,
+                    anim_time(ANIM_MED),
                 );
                 let underline = Rect::from_min_size(
                     Pos2::new(anim_x, target_rect.bottom() - 2.0),
@@ -1115,18 +1208,8 @@ impl RevoApp {
                     }
                 }
                 if self.module == ActiveModule::Uninstaller {
-                    let btn = if self.show_inspector {
-                        egui::Button::new(RichText::new("Properties").size(12.5).color(TEXT_PRIMARY))
-                            .fill(BG_SELECTED)
-                            .stroke(Stroke::new(1.0_f32, ACCENT_BLUE))
-                            .corner_radius(CornerRadius::same(4))
-                            .min_size(Vec2::new(0.0, 28.0))
-                    } else {
-                        toolbar_button("Properties")
-                    };
                     if ui
-                        .add(btn)
-                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .add(toolbar_button("Properties").active(self.show_inspector))
                         .clicked()
                     {
                         self.show_inspector = !self.show_inspector;
@@ -1192,13 +1275,216 @@ impl RevoApp {
             };
             ui.label(RichText::new(&self.status_line).size(11.5).color(status_col));
 
+            let show_checking = matches!(self.update_state, UpdateState::Checking)
+                && self
+                    .update_check_started
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(10));
+            let avail_upd = match &self.update_state {
+                UpdateState::Available { version, url, asset_url } => {
+                    Some((version.clone(), url.clone(), asset_url.clone()))
+                }
+                _ => None,
+            };
+            let right_reserve = if show_checking {
+                148.0
+            } else if avail_upd.is_some() {
+                138.0
+            } else {
+                54.0
+            } + if self.portable { 62.0 } else { 0.0 };
+            let lane_w = (ui.available_width() - right_reserve - 8.0).max(0.0);
+            if lane_w > 64.0 {
+                let (lane_rect, _) = ui.allocate_exact_size(Vec2::new(lane_w, 24.0), Sense::hover());
+                self.render_footer_snail(ui, full_rect, lane_rect);
+            }
+
+            let mut footer_open_url: Option<String> = None;
+            let mut footer_install: Option<(String, String)> = None;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
+                if show_checking {
+                    ui.label(
+                        RichText::new("Checking for updates...")
+                            .size(11.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .monospace()
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                    if let Some((ver, url, asset)) = avail_upd {
+                        if ui
+                            .link(
+                                RichText::new(format!("Update v{ver}"))
+                                    .size(11.0)
+                                    .color(ACCENT_BLUE),
+                            )
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
+                            if let Some(a) = asset {
+                                footer_install = Some((ver, a));
+                            } else {
+                                footer_open_url = Some(url);
+                            }
+                        }
+                    }
+                }
                 if self.portable {
                     ui.label(RichText::new("Portable").monospace().size(11.0).color(ACCENT_BLUE));
                 }
             });
+            if let Some((ver, asset)) = footer_install {
+                self.start_self_update(ver, asset);
+            } else if let Some(url) = footer_open_url {
+                open_external_url(&url);
+            }
         });
+    }
+
+    fn render_footer_snail(&mut self, ui: &mut egui::Ui, full_rect: Rect, lane_rect: Rect) {
+        let now = ui.ctx().input(|i| i.time);
+        let dt = match self.snail_last_t {
+            Some(prev) => ((now - prev) as f32).clamp(0.0, 0.05),
+            None => 0.0,
+        };
+        self.snail_last_t = Some(now);
+
+        let snail_w = 34.0_f32;
+        let snail_h = 20.0_f32;
+        let lane_start = lane_rect.left() - full_rect.left();
+        let lane_end = lane_rect.right() - full_rect.left();
+
+        let sx_cur = *self.snail_x.get_or_insert(lane_start + 16.0);
+        let sx_preview = if prefers_reduced_motion() {
+            lane_rect.center().x - snail_w * 0.5
+        } else {
+            full_rect.left() + sx_cur
+        };
+
+        let sy = lane_rect.bottom() - snail_h - 1.0;
+        let snail_hit = Rect::from_min_size(Pos2::new(sx_preview, sy), Vec2::new(snail_w, snail_h))
+            .intersect(lane_rect);
+        let hovered = if snail_hit.is_positive() {
+            let snail_resp = ui
+                .interact(snail_hit, ui.id().with("footer_snail"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            if snail_resp.clicked() {
+                self.snail_boost = 140.0;
+            }
+            snail_resp.hovered()
+        } else {
+            false
+        };
+        let paused = hovered || prefers_reduced_motion();
+
+        let mut next_x = sx_cur;
+        if !paused {
+            self.snail_boost = (self.snail_boost - 180.0 * dt).max(0.0);
+            next_x += (28.0 + self.snail_boost) * dt;
+            if next_x > lane_end + 8.0 {
+                next_x = lane_start - snail_w;
+            }
+            self.snail_x = Some(next_x);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        let sx = if prefers_reduced_motion() {
+            lane_rect.center().x - snail_w * 0.5
+        } else {
+            full_rect.left() + next_x
+        };
+        let p = ui.painter().with_clip_rect(lane_rect);
+
+        let trail_end = (sx + 10.0).min(lane_rect.right());
+        let trail_start = (trail_end - 110.0).max(lane_rect.left());
+        if trail_end > trail_start + 1.0 {
+            let steps = 8usize;
+            for i in 0..steps {
+                let f0 = i as f32 / steps as f32;
+                let f1 = (i + 1) as f32 / steps as f32;
+                let x0 = egui::lerp(trail_start..=trail_end, f0);
+                let x1 = egui::lerp(trail_start..=trail_end, f1);
+                let a = (140.0 * f1 * f1).round() as u8;
+                p.line_segment(
+                    [Pos2::new(x0, lane_rect.bottom() - 2.0), Pos2::new(x1, lane_rect.bottom() - 2.0)],
+                    Stroke::new(2.0_f32, Color32::from_rgba_unmultiplied(124, 58, 237, a)),
+                );
+            }
+        }
+
+        let phase = if prefers_reduced_motion() {
+            0.0_f32
+        } else {
+            (now * std::f64::consts::TAU / 1.15) as f32
+        };
+        let ant_phase = if prefers_reduced_motion() {
+            0.0_f32
+        } else {
+            (now * std::f64::consts::TAU / 1.6) as f32
+        };
+        let shell_bob = -0.7 * (0.5 - 0.5 * phase.cos());
+        let foot_stretch = 1.0 + 0.05 * (0.5 - 0.5 * phase.cos());
+        let ant_sway = 1.1 * ant_phase.sin();
+
+        let body_col = Color32::from_rgb(167, 139, 250);
+        let tip_col = Color32::from_rgb(196, 181, 253);
+        let shell_col = ACCENT_BLUE;
+        let spiral_col = Color32::from_rgb(237, 233, 254);
+
+        let pt = |u: f32, v: f32| -> Pos2 {
+            Pos2::new(sx + (u / 64.0) * snail_w, sy + (v / 36.0) * snail_h)
+        };
+        let pt_body = |u: f32, v: f32| -> Pos2 {
+            let cu = 28.0 + (u - 28.0) * foot_stretch;
+            Pos2::new(sx + (cu / 64.0) * snail_w, sy + (v / 36.0) * snail_h)
+        };
+
+        let foot_rect = Rect::from_min_max(pt_body(8.0, 26.0), pt_body(50.5, 31.5));
+        p.rect_filled(foot_rect, CornerRadius::same(4), body_col);
+        p.line_segment(
+            [pt_body(35.0, 28.0), pt_body(49.5, 24.8)],
+            Stroke::new(4.2_f32, body_col),
+        );
+
+        let head = pt_body(50.0, 24.6);
+        p.circle_filled(head, 3.0, body_col);
+        p.circle_filled(pt_body(51.0, 24.0), 0.85, Color32::from_rgb(20, 20, 22));
+
+        let ant1_a = pt_body(49.0, 22.0);
+        let ant1_b = Pos2::new(pt(53.5, 14.0).x + ant_sway, pt(53.5, 14.0).y);
+        p.line_segment([ant1_a, ant1_b], Stroke::new(1.2_f32, body_col));
+        p.circle_filled(ant1_b, 1.1, tip_col);
+
+        let ant2_a = pt_body(51.5, 22.8);
+        let ant2_b = Pos2::new(pt(57.2, 17.2).x + ant_sway * 0.85, pt(57.2, 17.2).y);
+        p.line_segment([ant2_a, ant2_b], Stroke::new(1.1_f32, body_col));
+        p.circle_filled(ant2_b, 0.95, tip_col);
+
+        let shell_center = Pos2::new(pt(27.0, 18.0).x, pt(27.0, 18.0).y + shell_bob);
+        let shell_r = 6.7_f32;
+        p.circle(
+            shell_center,
+            shell_r,
+            shell_col,
+            Stroke::new(1.1_f32, tip_col),
+        );
+
+        let mut spiral_pts = Vec::with_capacity(20);
+        for step in 0..=18 {
+            let t = step as f32 / 18.0;
+            let ang = t * 3.1 * std::f32::consts::PI;
+            let r = 0.6 + 4.0 * t;
+            spiral_pts.push(Pos2::new(
+                shell_center.x + ang.cos() * r,
+                shell_center.y + ang.sin() * r,
+            ));
+        }
+        p.add(egui::Shape::line(spiral_pts, Stroke::new(1.1_f32, spiral_col)));
     }
 
     fn render_uninstaller(&mut self, ui: &mut egui::Ui) {
@@ -1376,7 +1662,7 @@ impl RevoApp {
                 }
 
                 let row_h = 28.0;
-                egui::ScrollArea::vertical()
+                let scroll_out = egui::ScrollArea::vertical()
                     .id_salt("apps_details_scroll")
                     .auto_shrink([false, false])
                     .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1396,14 +1682,14 @@ impl RevoApp {
 
                             let base_bg = if idx % 2 == 1 { BG_ROW_ALT } else { BG_GRID };
                             let hover_t = ui.ctx().animate_bool_with_time(
-                                ui.id().with(("row_hover", idx)),
+                                ui.id().with(("row_hover", &app.id)),
                                 resp.hovered() && !is_sel,
-                                ANIM_FAST,
+                                anim_time(ANIM_FAST),
                             );
                             let sel_t = ease_out_cubic(ui.ctx().animate_bool_with_time(
-                                ui.id().with(("row_sel", idx)),
+                                ui.id().with(("row_sel", &app.id)),
                                 is_sel,
-                                ANIM_FAST,
+                                anim_time(ANIM_FAST),
                             ));
                             let bg = lerp_color(lerp_color(base_bg, BG_HOVER, hover_t), BG_SELECTED, sel_t);
                             ui.painter().rect_filled(rect, CornerRadius::ZERO, bg);
@@ -1557,10 +1843,7 @@ impl RevoApp {
                                 if !app.url_info_about.is_empty()
                                     && ui.button("Program Website").clicked()
                                 {
-                                    let _ = Command::new("cmd")
-                                        .args(["/C", "start", "", &app.url_info_about])
-                                        .creation_flags(0x08000000)
-                                        .spawn();
+                                    open_external_url(&app.url_info_about);
                                     ui.close_menu();
                                 }
                                 if ui.button("Remove Entry").clicked() && self.busy_label.is_none() {
@@ -1599,6 +1882,7 @@ impl RevoApp {
                             });
                         }
                     });
+                paint_glow_scrollbar(ui, &scroll_out, true);
             }
             AppViewMode::Icons => {
                 egui::Frame::new()
@@ -1616,7 +1900,7 @@ impl RevoApp {
                             .max(200.0);
                         let row_count = filtered.len().div_ceil(cols);
 
-                        egui::ScrollArea::vertical()
+                        let scroll_out = egui::ScrollArea::vertical()
                             .id_salt("apps_icons_scroll")
                             .auto_shrink([false, false])
                             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1642,12 +1926,12 @@ impl RevoApp {
                                             let hover_t = ui.ctx().animate_bool_with_time(
                                                 ui.id().with(("tile_h", &app.id)),
                                                 resp.hovered() && !pressed,
-                                                ANIM_FAST,
+                                                anim_time(ANIM_FAST),
                                             );
                                             let sel_t = ui.ctx().animate_bool_with_time(
                                                 ui.id().with(("tile_s", &app.id)),
                                                 is_sel,
-                                                ANIM_FAST,
+                                                anim_time(ANIM_FAST),
                                             );
                                             let lift_y = -1.5 * ease_out_cubic(hover_t);
                                             let rect = slot_rect.translate(Vec2::new(0.0, lift_y));
@@ -1779,6 +2063,7 @@ impl RevoApp {
                                     });
                                 }
                             });
+                        paint_glow_scrollbar(ui, &scroll_out, true);
                     });
             }
         }
@@ -1866,7 +2151,7 @@ impl RevoApp {
         let mut ctx_uninst: Option<WindowsStoreApp> = None;
         let mut ctx_scan: Option<WindowsStoreApp> = None;
 
-        egui::ScrollArea::vertical()
+        let scroll_out = egui::ScrollArea::vertical()
             .id_salt("win_apps_scroll")
             .auto_shrink([false, false])
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
@@ -1964,6 +2249,7 @@ impl RevoApp {
                     });
                 }
             });
+        paint_glow_scrollbar(ui, &scroll_out, true);
 
         self.selected_win_app = next_sel;
         if let Some(wa) = ctx_uninst {
@@ -1980,7 +2266,9 @@ impl RevoApp {
             return;
         };
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let insp_out = egui::ScrollArea::vertical()
+            .id_salt("inspector_scroll")
+            .show(ui, |ui| {
             ui.label(RichText::new(&app.name).size(14.5).strong().color(TEXT_PRIMARY));
             if !app.publisher.is_empty() {
                 ui.label(RichText::new(&app.publisher).size(12.0).color(TEXT_SECONDARY));
@@ -2038,6 +2326,7 @@ impl RevoApp {
                 inspector_field(ui, "Uninstall Command", &app.uninstall_string, true);
             }
         });
+        paint_glow_scrollbar(ui, &insp_out, false);
     }
 
     fn render_leftovers(&mut self, ui: &mut egui::Ui) {
@@ -2314,7 +2603,8 @@ impl RevoApp {
                     .map(|(i, _)| i)
                     .collect();
 
-                egui::ScrollArea::vertical()
+                let lo_files_out = egui::ScrollArea::vertical()
+                    .id_salt("lo_files_scroll")
                     .auto_shrink([false, false])
                     .show_rows(ui, 26.0, indices.len(), |ui, range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -2363,6 +2653,7 @@ impl RevoApp {
                             });
                         }
                     });
+                paint_glow_scrollbar(ui, &lo_files_out, false);
             }
             LeftoverView::Registry => {
                 let indices: Vec<usize> = report
@@ -2384,7 +2675,8 @@ impl RevoApp {
                     .map(|(i, _)| i)
                     .collect();
 
-                egui::ScrollArea::vertical()
+                let lo_reg_out = egui::ScrollArea::vertical()
+                    .id_salt("lo_reg_scroll")
                     .auto_shrink([false, false])
                     .show_rows(ui, 26.0, indices.len(), |ui, range| {
                         ui.spacing_mut().item_spacing.y = 0.0;
@@ -2422,6 +2714,7 @@ impl RevoApp {
                             });
                         }
                     });
+                paint_glow_scrollbar(ui, &lo_reg_out, false);
             }
         }
 
@@ -2459,16 +2752,17 @@ impl RevoApp {
 
         egui::Frame::new()
             .fill(BG_GRID)
-            .inner_margin(Margin::symmetric(0, 20))
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let list_w = (avail_w - 48.0).clamp(320.0, 960.0);
-                let side_pad = ((avail_w - list_w) * 0.5).max(24.0);
-
-                egui::ScrollArea::vertical()
+                let backups_out = egui::ScrollArea::vertical()
                     .id_salt("backups_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        let list_w = (avail_w - SPACE_2XL).clamp(320.0, 960.0);
+                        let side_pad = ((avail_w - list_w) * 0.5).max(SPACE_LG);
+                        let inner_w = (list_w - SPACE_LG * 2.0 - 2.0).max(260.0);
+
+                        ui.add_space(SPACE_XL);
                         ui.horizontal(|ui| {
                             ui.add_space(side_pad);
                             ui.allocate_ui_with_layout(
@@ -2481,24 +2775,38 @@ impl RevoApp {
                                         return;
                                     }
                                     for entry in &self.backups {
-                                        group_frame().inner_margin(Margin::symmetric(16, 12)).show(ui, |ui| {
-                                            ui.set_min_width(list_w - 34.0);
-                                            ui.set_max_width(list_w - 34.0);
+                                        group_frame().inner_margin(Margin::symmetric(SPACE_LG as i8, SPACE_MD as i8)).show(ui, |ui| {
+                                            ui.set_min_width(inner_w);
+                                            ui.set_max_width(inner_w);
                                             ui.horizontal(|ui| {
-                                                ui.vertical(|ui| {
-                                                    ui.label(RichText::new(&entry.name).strong().color(TEXT_PRIMARY));
-                                                    ui.add_space(2.0);
-                                                    ui.label(
-                                                        RichText::new(format!(
-                                                            "{} quarantined items  |  {}  |  Registry backup: {}",
-                                                            entry.quarantine_count,
-                                                            format_bytes(entry.total_bytes),
-                                                            if entry.has_reg_backup { "Available" } else { "None" }
-                                                        ))
-                                                        .size(11.5)
-                                                        .color(TEXT_SECONDARY),
-                                                    );
-                                                });
+                                                let actions_w = if entry.has_reg_backup { 320.0 } else { 190.0 };
+                                                let text_w = (inner_w - actions_w - SPACE_LG).max(120.0);
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(text_w, 0.0),
+                                                    Layout::top_down(Align::LEFT),
+                                                    |ui| {
+                                                        ui.set_max_width(text_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(&entry.name).strong().color(TEXT_PRIMARY),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(format!(
+                                                                    "{} quarantined items  |  {}  |  Registry backup: {}",
+                                                                    entry.quarantine_count,
+                                                                    format_bytes(entry.total_bytes),
+                                                                    if entry.has_reg_backup { "Available" } else { "None" }
+                                                                ))
+                                                                .size(11.5)
+                                                                .color(TEXT_SECONDARY),
+                                                            )
+                                                            .wrap(),
+                                                        );
+                                                    },
+                                                );
                                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                                     if ui
                                                         .add_enabled(self.busy_label.is_none(), danger_button("Delete"))
@@ -2517,12 +2825,14 @@ impl RevoApp {
                                                 });
                                             });
                                         });
-                                        ui.add_space(10.0);
+                                        ui.add_space(SPACE_MD);
                                     }
                                 },
                             );
                         });
+                        ui.add_space(SPACE_MD);
                     });
+                paint_glow_scrollbar(ui, &backups_out, false);
             });
 
         if let Some((path, name)) = pending_delete {
@@ -2533,17 +2843,18 @@ impl RevoApp {
     fn render_options(&mut self, ui: &mut egui::Ui) {
         egui::Frame::new()
             .fill(BG_GRID)
-            .inner_margin(Margin::symmetric(0, 24))
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let col_w = (avail_w - 48.0).clamp(320.0, 840.0);
-                let side_pad = ((avail_w - col_w) * 0.5).max(24.0);
-                let inner_w = (col_w - 34.0).max(280.0);
-
-                egui::ScrollArea::vertical()
+                let opts_out = egui::ScrollArea::vertical()
                     .id_salt("options_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let avail_w = ui.available_width();
+                        let col_w = (avail_w - SPACE_2XL).clamp(300.0, SETTINGS_COL_MAX_W);
+                        let side_pad = ((avail_w - col_w) * 0.5).max(SPACE_LG);
+                        let card_inner_w = (col_w - 2.0).max(298.0);
+                        let padded_inner_w = (card_inner_w - SPACE_LG * 2.0).max(266.0);
+
+                        ui.add_space(SPACE_XL);
                         ui.horizontal(|ui| {
                             ui.add_space(side_pad);
                             ui.allocate_ui_with_layout(
@@ -2551,129 +2862,132 @@ impl RevoApp {
                                 Layout::top_down(Align::LEFT),
                                 |ui| {
                                     ui.set_max_width(col_w);
+                                    ui.spacing_mut().item_spacing.y = 0.0;
 
-                                    ui.label(RichText::new("Scanning Engine").size(14.5).strong().color(TEXT_PRIMARY));
-                                    ui.add_space(6.0);
+                                    settings_section_header(ui, "Scanning Engine");
 
-                                    group_frame().show(ui, |ui| {
-                                        ui.set_min_width(inner_w);
-                                        ui.set_max_width(inner_w);
+                                    settings_card_frame().show(ui, |ui| {
+                                        egui::Frame::new()
+                                            .inner_margin(Margin::same(SPACE_LG as i8))
+                                            .show(ui, |ui| {
+                                                ui.set_min_width(padded_inner_w);
+                                                ui.set_max_width(padded_inner_w);
+                                                ui.spacing_mut().item_spacing.y = SPACE_SM;
 
-                                        ui.label(RichText::new("Default Scan Depth").size(13.0).color(TEXT_PRIMARY));
-                                        ui.add_space(8.0);
-
-                                        segmented_control(
-                                            ui,
-                                            "scan_mode_opt_seg",
-                                            &mut self.scan_mode,
-                                            &[
-                                                (ScanMode::Safe, "Safe"),
-                                                (ScanMode::Moderate, "Moderate"),
-                                                (ScanMode::Advanced, "Advanced"),
-                                            ],
-                                            34.0,
-                                            inner_w.min(440.0),
-                                        );
-
-                                        ui.add_space(10.0);
-                                        let desc = match self.scan_mode {
-                                            ScanMode::Safe => "Core Uninstall keys, primary install directories, and high-confidence tokens only.",
-                                            ScanMode::Moderate => "Includes extended registry classes, MSI components, shortcuts, scheduled tasks, and AppData.",
-                                            ScanMode::Advanced => "Full NTFS Master File Table and deep COM/CLSID/TypeLib registry sweep across all tokens.",
-                                        };
-                                        ui.label(RichText::new(desc).size(12.0).color(TEXT_SECONDARY));
-                                    });
-
-                                    ui.add_space(18.0);
-                                    ui.label(RichText::new("Uninstall & Cleanup").size(14.5).strong().color(TEXT_PRIMARY));
-                                    ui.add_space(6.0);
-
-                                    egui::Frame::new()
-                                        .fill(BG_CHROME)
-                                        .stroke(Stroke::new(1.0_f32, BORDER_GRID))
-                                        .corner_radius(CornerRadius::same(6))
-                                        .inner_margin(Margin::same(6))
-                                        .show(ui, |ui| {
-                                            let row_w = (col_w - 14.0).max(280.0);
-                                            ui.set_min_width(row_w);
-                                            ui.set_max_width(row_w);
-                                            ui.spacing_mut().item_spacing.y = 0.0;
-
-                                            setting_toggle_row(
-                                                ui,
-                                                "opt_quarantine",
-                                                "Quarantine backup",
-                                                "Move deleted leftover files to a restore folder and export a .reg backup before removal.",
-                                                &mut self.use_quarantine,
-                                                row_w,
-                                            );
-                                            ui.separator();
-                                            setting_toggle_row(
-                                                ui,
-                                                "opt_restore_point",
-                                                "System Restore Point",
-                                                "Create a Windows System Restore Point before running the built-in uninstaller.",
-                                                &mut self.create_restore_point,
-                                                row_w,
-                                            );
-                                            ui.separator();
-                                            setting_toggle_row(
-                                                ui,
-                                                "opt_kill_procs",
-                                                "Stop running processes",
-                                                "Terminate active processes belonging to the target application prior to uninstall and cleanup.",
-                                                &mut self.kill_running_processes,
-                                                row_w,
-                                            );
-                                            ui.separator();
-                                            setting_toggle_row(
-                                                ui,
-                                                "opt_quiet",
-                                                "Silent uninstaller",
-                                                "Prefer registered silent or unattended uninstall commands automatically when available.",
-                                                &mut self.quiet_uninstall,
-                                                row_w,
-                                            );
-                                            ui.separator();
-                                            setting_toggle_row(
-                                                ui,
-                                                "opt_inspector",
-                                                "Properties inspector",
-                                                "Show the right-hand application metadata drawer in Uninstaller view.",
-                                                &mut self.show_inspector,
-                                                row_w,
-                                            );
-                                            ui.separator();
-                                            setting_toggle_row(
-                                                ui,
-                                                "opt_tray",
-                                                "Minimize to system tray",
-                                                "Keep UnSnail running in the Windows notification area when closing the window.",
-                                                &mut self.minimize_to_tray,
-                                                row_w,
-                                            );
-                                        });
-
-                                    ui.add_space(18.0);
-                                    ui.label(RichText::new("Storage & Privileges").size(14.5).strong().color(TEXT_PRIMARY));
-                                    ui.add_space(6.0);
-
-                                    group_frame().show(ui, |ui| {
-                                        ui.set_min_width(inner_w);
-                                        ui.set_max_width(inner_w);
-
-                                        let backup_dir = backups_root_dir();
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(RichText::new("Backup directory").size(13.0).color(TEXT_PRIMARY));
                                                 ui.label(
-                                                    RichText::new(backup_dir.to_string_lossy().as_ref())
-                                                        .monospace()
-                                                        .size(11.5)
-                                                        .color(TEXT_SECONDARY),
+                                                    RichText::new("Default Scan Depth")
+                                                        .size(13.0)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+
+                                                segmented_control(
+                                                    ui,
+                                                    "scan_mode_opt_seg",
+                                                    &mut self.scan_mode,
+                                                    &[
+                                                        (ScanMode::Safe, "Safe"),
+                                                        (ScanMode::Moderate, "Moderate"),
+                                                        (ScanMode::Advanced, "Advanced"),
+                                                    ],
+                                                    36.0,
+                                                    padded_inner_w,
+                                                );
+
+                                                let desc = match self.scan_mode {
+                                                    ScanMode::Safe => "Core Uninstall keys, primary install directories, and high-confidence tokens only.",
+                                                    ScanMode::Moderate => "Includes extended registry classes, MSI components, shortcuts, scheduled tasks, and AppData.",
+                                                    ScanMode::Advanced => "Full NTFS Master File Table and deep COM/CLSID/TypeLib registry sweep across all tokens.",
+                                                };
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(desc).size(12.0).color(TEXT_SECONDARY),
+                                                    )
+                                                    .wrap(),
                                                 );
                                             });
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    });
+
+                                    ui.add_space(SPACE_XL);
+                                    settings_section_header(ui, "Uninstall & Cleanup");
+
+                                    settings_card_frame().show(ui, |ui| {
+                                        ui.set_min_width(card_inner_w);
+                                        ui.set_max_width(card_inner_w);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                                        setting_toggle_row(
+                                            ui,
+                                            "opt_quarantine",
+                                            "Quarantine backup",
+                                            "Move deleted leftover files to a restore folder and export a .reg backup before removal.",
+                                            &mut self.use_quarantine,
+                                            card_inner_w,
+                                        );
+                                        settings_hairline(ui);
+                                        setting_toggle_row(
+                                            ui,
+                                            "opt_restore_point",
+                                            "System Restore Point",
+                                            "Create a Windows System Restore Point before running the built-in uninstaller.",
+                                            &mut self.create_restore_point,
+                                            card_inner_w,
+                                        );
+                                        settings_hairline(ui);
+                                        setting_toggle_row(
+                                            ui,
+                                            "opt_kill_procs",
+                                            "Stop running processes",
+                                            "Terminate active processes belonging to the target application prior to uninstall and cleanup.",
+                                            &mut self.kill_running_processes,
+                                            card_inner_w,
+                                        );
+                                        settings_hairline(ui);
+                                        setting_toggle_row(
+                                            ui,
+                                            "opt_quiet",
+                                            "Silent uninstaller",
+                                            "Prefer registered silent or unattended uninstall commands automatically when available.",
+                                            &mut self.quiet_uninstall,
+                                            card_inner_w,
+                                        );
+                                        settings_hairline(ui);
+                                        setting_toggle_row(
+                                            ui,
+                                            "opt_inspector",
+                                            "Properties inspector",
+                                            "Show the right-hand application metadata drawer in Uninstaller view.",
+                                            &mut self.show_inspector,
+                                            card_inner_w,
+                                        );
+                                        settings_hairline(ui);
+                                        setting_toggle_row(
+                                            ui,
+                                            "opt_tray",
+                                            "Minimize to system tray",
+                                            "Keep UnSnail running in the Windows notification area when closing the window.",
+                                            &mut self.minimize_to_tray,
+                                            card_inner_w,
+                                        );
+                                    });
+
+                                    ui.add_space(SPACE_XL);
+                                    settings_section_header(ui, "Storage & Privileges");
+
+                                    settings_card_frame().show(ui, |ui| {
+                                        ui.set_min_width(card_inner_w);
+                                        ui.set_max_width(card_inner_w);
+                                        ui.spacing_mut().item_spacing.y = 0.0;
+
+                                        let backup_dir = backups_root_dir();
+                                        settings_action_row(
+                                            ui,
+                                            card_inner_w,
+                                            "Backup directory",
+                                            backup_dir.to_string_lossy().as_ref(),
+                                            TEXT_SECONDARY,
+                                            true,
+                                            112.0,
+                                            |ui| {
                                                 if ui
                                                     .add(toolbar_button("Open Folder"))
                                                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -2682,79 +2996,83 @@ impl RevoApp {
                                                     let _ = fs::create_dir_all(&backup_dir);
                                                     let _ = Command::new("explorer").arg(&backup_dir).spawn();
                                                 }
-                                            });
-                                        });
+                                            },
+                                        );
 
-                                        ui.add_space(10.0);
-                                        ui.separator();
-                                        ui.add_space(10.0);
+                                        settings_hairline(ui);
 
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(RichText::new("Execution privilege").size(13.0).color(TEXT_PRIMARY));
-                                                if self.elevated {
-                                                    ui.label(
-                                                        RichText::new("Administrator: Direct NTFS Master File Table scanning and HKLM cleanup active.")
-                                                            .size(11.5)
-                                                            .color(ACCENT_SUCCESS),
-                                                    );
-                                                } else {
-                                                    ui.label(
-                                                        RichText::new("Standard User: Elevate to Administrator for NTFS MFT scanning.")
-                                                            .size(11.5)
-                                                            .color(ACCENT_WARNING),
-                                                    );
-                                                }
-                                            });
-                                            if !self.elevated {
-                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                    if ui
-                                                        .add(primary_button("Restart as Administrator"))
-                                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                                        .clicked()
-                                                    {
-                                                        match relaunch_as_admin() {
-                                                            Ok(()) => std::process::exit(0),
-                                                            Err(e) => self.status_line = e,
-                                                        }
+                                        let (priv_text, priv_col, priv_reserve) = if self.elevated {
+                                            (
+                                                "Administrator: Direct NTFS Master File Table scanning and HKLM cleanup active.",
+                                                ACCENT_SUCCESS,
+                                                0.0,
+                                            )
+                                        } else {
+                                            (
+                                                "Standard User: Elevate to Administrator for NTFS MFT scanning.",
+                                                ACCENT_WARNING,
+                                                184.0,
+                                            )
+                                        };
+                                        settings_action_row(
+                                            ui,
+                                            card_inner_w,
+                                            "Execution privilege",
+                                            priv_text,
+                                            priv_col,
+                                            false,
+                                            priv_reserve,
+                                            |ui| {
+                                                if ui
+                                                    .add(primary_button("Restart as Administrator"))
+                                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    match relaunch_as_admin() {
+                                                        Ok(()) => std::process::exit(0),
+                                                        Err(e) => self.status_line = e,
                                                     }
-                                                });
-                                            }
-                                        });
-                                        ui.add_space(10.0);
-                                        ui.separator();
-                                        ui.add_space(10.0);
+                                                }
+                                            },
+                                        );
+
+                                        settings_hairline(ui);
 
                                         let mut trigger_check = false;
                                         let mut open_rel: Option<String> = None;
                                         let mut trigger_self_update: Option<(String, String)> = None;
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    RichText::new(format!("UnSnail v{}", env!("CARGO_PKG_VERSION")))
-                                                        .size(13.0)
-                                                        .color(TEXT_PRIMARY),
-                                                );
-                                                match &self.update_state {
-                                                    UpdateState::Checking => {
-                                                        ui.label(RichText::new("Checking GitHub Releases...").size(11.5).color(TEXT_SECONDARY));
-                                                    }
-                                                    UpdateState::UpToDate => {
-                                                        ui.label(RichText::new("You are running the latest official release.").size(11.5).color(ACCENT_SUCCESS));
-                                                    }
-                                                    UpdateState::Available { version, .. } => {
-                                                        ui.label(
-                                                            RichText::new(format!("Newer release v{version} is available on GitHub."))
-                                                                .size(11.5)
-                                                                .color(ACCENT_WARNING),
-                                                        );
-                                                    }
-                                                    UpdateState::Unavailable => {
-                                                        ui.label(RichText::new("Unable to reach GitHub Releases (offline or no release published yet).").size(11.5).color(TEXT_MUTED));
-                                                    }
-                                                }
-                                            });
-                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let (upd_msg, upd_col, upd_reserve) = match &self.update_state {
+                                            UpdateState::Checking => (
+                                                "Checking GitHub Releases...".to_string(),
+                                                TEXT_SECONDARY,
+                                                148.0,
+                                            ),
+                                            UpdateState::UpToDate => (
+                                                "You are running the latest official release.".to_string(),
+                                                ACCENT_SUCCESS,
+                                                148.0,
+                                            ),
+                                            UpdateState::Available { version, .. } => (
+                                                format!("Newer release v{version} is available on GitHub."),
+                                                ACCENT_WARNING,
+                                                268.0,
+                                            ),
+                                            UpdateState::Unavailable => (
+                                                "Unable to reach GitHub Releases (offline or no release published yet).".to_string(),
+                                                TEXT_MUTED,
+                                                148.0,
+                                            ),
+                                        };
+                                        let version_title = format!("UnSnail v{}", env!("CARGO_PKG_VERSION"));
+                                        settings_action_row(
+                                            ui,
+                                            card_inner_w,
+                                            &version_title,
+                                            &upd_msg,
+                                            upd_col,
+                                            false,
+                                            upd_reserve,
+                                            |ui| {
                                                 if ui
                                                     .add(toolbar_button("Check for Updates"))
                                                     .on_hover_cursor(CursorIcon::PointingHand)
@@ -2780,8 +3098,8 @@ impl RevoApp {
                                                         }
                                                     }
                                                 }
-                                            });
-                                        });
+                                            },
+                                        );
                                         if trigger_check {
                                             self.spawn_update_check();
                                         }
@@ -2789,34 +3107,51 @@ impl RevoApp {
                                             self.start_self_update(ver, asset);
                                         }
                                         if let Some(u) = open_rel {
-                                            let _ = Command::new("cmd")
-                                                .args(["/C", "start", "", &u])
-                                                .creation_flags(0x08000000)
-                                                .spawn();
+                                            open_external_url(&u);
                                         }
                                     });
                                 },
                             );
                         });
+                        ui.add_space(SPACE_XL);
                     });
+                paint_glow_scrollbar(ui, &opts_out, false);
             });
     }
 
     fn render_confirm_modal(&mut self, ctx: &egui::Context) {
         let modal_open = self.confirm_action.is_some();
-        let scrim_t = ctx.animate_bool_with_time(egui::Id::new("modal_scrim_anim"), modal_open, 0.12);
-        if scrim_t > 0.01 {
-            let screen = ctx.screen_rect();
-            let alpha = (115.0 * scrim_t).round() as u8;
-            ctx.layer_painter(egui::LayerId::new(
-                egui::Order::Middle,
-                egui::Id::new("modal_scrim_layer"),
-            ))
-            .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+        if let Some(act) = &self.confirm_action {
+            self.closing_confirm = Some(act.clone());
         }
-        if !modal_open {
+        let scrim_t = ctx.animate_bool_with_time(
+            egui::Id::new("modal_scrim_anim"),
+            modal_open,
+            anim_time(ANIM_SLOW),
+        );
+        if scrim_t <= 0.005 {
+            if !modal_open {
+                self.closing_confirm = None;
+            }
             return;
         }
+        let eased = if modal_open {
+            ease_out_cubic(scrim_t)
+        } else {
+            ease_in_out_cubic(scrim_t)
+        };
+        let screen = ctx.screen_rect();
+        let alpha = (125.0 * eased).round() as u8;
+        ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::new("modal_scrim_layer"),
+        ))
+        .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(alpha));
+
+        let active_modal = self.confirm_action.clone().or_else(|| self.closing_confirm.clone());
+        let Some(shown_action) = active_modal else {
+            return;
+        };
 
         let mut close_modal = false;
         let mut execute_uninstall: Option<InstalledApp> = None;
@@ -2826,17 +3161,22 @@ impl RevoApp {
         let mut execute_delete_leftovers = false;
         let mut execute_delete_backup: Option<(PathBuf, String)> = None;
 
-        let modal_offset_y = (1.0 - ease_out_cubic(scrim_t)) * 10.0;
+        let modal_offset_y = if prefers_reduced_motion() {
+            0.0
+        } else {
+            (1.0 - eased) * 10.0
+        };
         egui::Window::new("Confirm")
             .order(egui::Order::Foreground)
             .collapsible(false)
             .resizable(false)
+            .interactable(modal_open)
             .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, modal_offset_y))
             .fixed_size(Vec2::new(430.0, 185.0))
             .show(ctx, |ui| {
-                ui.set_opacity(ease_out_cubic(scrim_t));
-                match &self.confirm_action {
-                Some(ConfirmAction::Uninstall(app)) => {
+                ui.set_opacity(eased);
+                match &shown_action {
+                ConfirmAction::Uninstall(app) => {
                     ui.label(RichText::new(format!("Uninstall {}?", app.name)).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2864,7 +3204,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::UninstallWindowsApp(wa)) => {
+                ConfirmAction::UninstallWindowsApp(wa) => {
                     ui.label(RichText::new(format!("Remove {}?", wa.display_name)).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2882,7 +3222,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::ForcedUninstallPrompt) => {
+                ConfirmAction::ForcedUninstallPrompt => {
                     ui.label(RichText::new("Forced Uninstall").size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2915,7 +3255,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::RemoveEntry(app)) => {
+                ConfirmAction::RemoveEntry(app) => {
                     ui.label(RichText::new(format!("Remove entry for {}?", app.name)).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2933,7 +3273,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::DeleteLeftovers) => {
+                ConfirmAction::DeleteLeftovers => {
                     let (files_n, reg_n) = self
                         .report
                         .as_ref()
@@ -2972,7 +3312,7 @@ impl RevoApp {
                         }
                     });
                 }
-                Some(ConfirmAction::DeleteBackup(path, name)) => {
+                ConfirmAction::DeleteBackup(path, name) => {
                     ui.label(RichText::new(format!("Delete backup {name}?")).size(14.0).strong().color(TEXT_PRIMARY));
                     ui.add_space(4.0);
                     ui.label(
@@ -2990,7 +3330,6 @@ impl RevoApp {
                         }
                     });
                 }
-                None => {}
             }
             });
 
@@ -3047,7 +3386,7 @@ fn ribbon_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
         let hover_t = ui.ctx().animate_bool_with_time(
             ui.id().with(("tab_hover", label)),
             resp.hovered(),
-            ANIM_FAST,
+            anim_time(ANIM_FAST),
         );
         if hover_t > 0.01 {
             ui.painter().rect_filled(
@@ -3195,7 +3534,7 @@ fn format_kb(kb: u64) -> String {
 }
 
 fn check_github_latest_release() -> UpdateState {
-    let Some(bytes) = http_get_https("api.github.com", "/repos/waybetterui/unsnail/releases/latest")
+    let Some(bytes) = http_get_https("api.github.com", "/repos/futurist4/unsnail/releases/latest")
     else {
         return UpdateState::Unavailable;
     };
@@ -3208,7 +3547,7 @@ fn check_github_latest_release() -> UpdateState {
     let url = val
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/waybetterui/unsnail/releases/latest")
+        .unwrap_or("https://github.com/futurist4/unsnail/releases/latest")
         .to_string();
     let asset_url = val
         .get("assets")
@@ -3322,6 +3661,10 @@ fn format_bytes(b: u64) -> String {
 }
 
 fn main() -> eframe::Result<()> {
+    let preload = thread::spawn(enumerate_installed_apps);
+    play_startup_logo_splash();
+    let preloaded_apps = preload.join().unwrap_or_else(|_| enumerate_installed_apps());
+
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([1360.0, 820.0])
         .with_min_inner_size([920.0, 560.0]);
@@ -3338,7 +3681,7 @@ fn main() -> eframe::Result<()> {
     if let Err(e) = eframe::run_native(
         &format!("UnSnail {}", env!("CARGO_PKG_VERSION")),
         options,
-        Box::new(|cc| Ok(Box::new(RevoApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(RevoApp::new(cc, preloaded_apps)))),
     ) {
         show_fatal_error(&format!("Failed to start UnSnail: {e}"));
         return Err(e);

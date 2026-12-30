@@ -1,4 +1,4 @@
-use crate::scanner::{FileLeftover, RegistryLeftover};
+use crate::scanner::{FileLeftover, RegistryLeftover, ScanMode};
 use chrono::Local;
 use std::env;
 use std::ffi::OsStr;
@@ -29,7 +29,8 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY, KEY_WRITE,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_READ, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    KEY_WRITE,
 };
 use winreg::RegKey;
 
@@ -103,11 +104,40 @@ pub fn is_portable_mode() -> bool {
     false
 }
 
-pub fn backups_root_dir() -> PathBuf {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppSettings {
+    pub scan_mode: ScanMode,
+    pub use_quarantine: bool,
+    pub create_restore_point: bool,
+    pub kill_running_processes: bool,
+    pub quiet_uninstall: bool,
+    pub show_inspector: bool,
+    pub minimize_to_tray: bool,
+    pub view_details: bool,
+    pub portable_store_tab: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            scan_mode: ScanMode::Moderate,
+            use_quarantine: true,
+            create_restore_point: false,
+            kill_running_processes: true,
+            quiet_uninstall: false,
+            show_inspector: false,
+            minimize_to_tray: true,
+            view_details: true,
+            portable_store_tab: false,
+        }
+    }
+}
+
+pub fn app_data_root_dir() -> PathBuf {
     if is_portable_mode() {
         if let Ok(exe) = env::current_exe() {
             if let Some(dir) = exe.parent() {
-                return dir.join("unsnail_data").join("backups");
+                return dir.join("unsnail_data");
             }
         }
     }
@@ -115,7 +145,91 @@ pub fn backups_root_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|_| env::temp_dir())
         .join("unsnail")
-        .join("backups")
+}
+
+pub fn backups_root_dir() -> PathBuf {
+    app_data_root_dir().join("backups")
+}
+
+pub fn settings_file_path() -> PathBuf {
+    app_data_root_dir().join("settings.json")
+}
+
+pub fn load_settings() -> AppSettings {
+    let mut out = AppSettings::default();
+    let path = settings_file_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return out;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return out;
+    };
+    if let Some(m) = v.get("scan_mode").and_then(|x| x.as_str()) {
+        out.scan_mode = match m {
+            "safe" => ScanMode::Safe,
+            "advanced" => ScanMode::Advanced,
+            _ => ScanMode::Moderate,
+        };
+    }
+    if let Some(b) = v.get("use_quarantine").and_then(|x| x.as_bool()) {
+        out.use_quarantine = b;
+    }
+    if let Some(b) = v.get("create_restore_point").and_then(|x| x.as_bool()) {
+        out.create_restore_point = b;
+    }
+    if let Some(b) = v.get("kill_running_processes").and_then(|x| x.as_bool()) {
+        out.kill_running_processes = b;
+    }
+    if let Some(b) = v.get("quiet_uninstall").and_then(|x| x.as_bool()) {
+        out.quiet_uninstall = b;
+    }
+    if let Some(b) = v.get("show_inspector").and_then(|x| x.as_bool()) {
+        out.show_inspector = b;
+    }
+    if let Some(b) = v.get("minimize_to_tray").and_then(|x| x.as_bool()) {
+        out.minimize_to_tray = b;
+    }
+    if let Some(b) = v.get("view_details").and_then(|x| x.as_bool()) {
+        out.view_details = b;
+    }
+    if let Some(b) = v.get("portable_store_tab").and_then(|x| x.as_bool()) {
+        out.portable_store_tab = b;
+    }
+    out
+}
+
+pub fn save_settings(s: &AppSettings) {
+    let path = settings_file_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let scan_str = match s.scan_mode {
+        ScanMode::Safe => "safe",
+        ScanMode::Moderate => "moderate",
+        ScanMode::Advanced => "advanced",
+    };
+    let payload = serde_json::json!({
+        "scan_mode": scan_str,
+        "use_quarantine": s.use_quarantine,
+        "create_restore_point": s.create_restore_point,
+        "kill_running_processes": s.kill_running_processes,
+        "quiet_uninstall": s.quiet_uninstall,
+        "show_inspector": s.show_inspector,
+        "minimize_to_tray": s.minimize_to_tray,
+        "view_details": s.view_details,
+        "portable_store_tab": s.portable_store_tab,
+    });
+    if let Ok(json_str) = serde_json::to_string_pretty(&payload) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, &json_str).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                let _ = fs::write(&path, json_str);
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = fs::write(&path, json_str);
+        }
+    }
 }
 
 pub fn execute_cleanup(
@@ -307,6 +421,7 @@ fn find_locking_processes(path: &Path) -> Vec<String> {
 fn delete_registry_item(item: &RegistryLeftover) -> Result<(), String> {
     let hkey = match item.hive.as_str() {
         "HKCU" => HKEY_CURRENT_USER,
+        "HKU" => HKEY_USERS,
         _ => HKEY_LOCAL_MACHINE,
     };
     let wow = if item.wow64_32 {
@@ -338,10 +453,12 @@ fn write_registry_backup(path: &Path, items: &[&RegistryLeftover]) -> Result<(),
     for item in items {
         let full_hive = match item.hive.as_str() {
             "HKCU" => "HKEY_CURRENT_USER",
+            "HKU" => "HKEY_USERS",
             _ => "HKEY_LOCAL_MACHINE",
         };
         let hkey = match item.hive.as_str() {
             "HKCU" => HKEY_CURRENT_USER,
+            "HKU" => HKEY_USERS,
             _ => HKEY_LOCAL_MACHINE,
         };
         let wow = if item.wow64_32 {
@@ -402,12 +519,7 @@ pub fn remove_uninstall_entry(app: &crate::apps::InstalledApp) -> Result<PathBuf
         .take(40)
         .collect();
     let stamp = Local::now().format("%Y%m%d_%H%M%S");
-    let backup_dir = env::var("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| env::temp_dir())
-        .join("unsnail")
-        .join("backups")
-        .join(format!("{stamp}_entry_{safe_name}"));
+    let backup_dir = backups_root_dir().join(format!("{stamp}_entry_{safe_name}"));
     let _ = fs::create_dir_all(&backup_dir);
     let reg_backup = backup_dir.join("registry_backup.reg");
     let _ = write_registry_backup(&reg_backup, &[&item]);
