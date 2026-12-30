@@ -18,16 +18,38 @@ pub struct AppSeeds {
 }
 
 const STOP_WORDS: &[&str] = &[
-    "app", "application", "apps", "bin", "cache", "client", "common", "company", "config",
-    "core", "corp", "corporation", "data", "desktop", "driver", "drivers", "edition", "files",
-    "for", "free", "game", "games", "global", "group", "helper", "inc", "install", "installer",
-    "intel", "international", "launcher", "lib", "llc", "local", "ltd", "main", "manager",
-    "media", "microsoft", "net", "network", "online", "open", "player", "plugin", "pro",
-    "program", "programs", "public", "release", "runtime", "server", "service", "services",
-    "setup", "shared", "software", "standard", "studio", "support", "system", "technologies",
-    "technology", "temp", "the", "tool", "tools", "uninstall", "uninstaller", "update",
-    "updater", "user", "users", "util", "utilities", "utility", "version", "win", "win32",
-    "win64", "windows", "x64", "x86",
+    "app", "appdata", "application", "apps", "backup", "backups", "bin", "browse", "browser",
+    "cache", "cached", "clean", "cleaner", "client", "command", "commands", "common", "company",
+    "component", "components", "config", "configuration", "connection", "connections", "console",
+    "contacts", "control", "controls", "core", "corp", "corporation", "current", "data", "date",
+    "debug", "default", "defaults", "design", "designs", "desktop", "desktops", "device",
+    "devices", "disk", "disks", "document", "documents", "domain", "domains", "downloads",
+    "drive", "driver", "drivers", "drivers32", "edit", "edition", "emulator", "enterprise",
+    "execute", "exit", "explore", "explorer", "express", "extension", "extensions", "favorites",
+    "file", "files", "firewall", "folder", "folders", "font", "fonts", "for", "framework", "free",
+    "freeware", "full", "game", "games", "gateway", "gateways", "global", "group", "hardware",
+    "help", "helper", "host", "hosting", "hotfix", "icon", "icons", "inc", "info", "install",
+    "installer", "installers", "intel", "interactive", "international", "internet",
+    "internetexplorer", "key", "keys", "launcher", "lib", "license", "light", "links", "llc",
+    "local", "log", "logo", "logs", "ltd", "main", "manager", "media", "menu", "message",
+    "messenger", "microsoft", "mobile", "module", "modules", "monitor", "monitors", "multimedia",
+    "music", "net", "network", "networks", "object", "objects", "office", "online", "open",
+    "option", "options", "panel", "panels", "personal", "phone", "phones", "pictures", "platform",
+    "platforms", "player", "players", "plugin", "plugins", "point", "policies", "policy",
+    "portable", "presentation", "print", "printers", "pro", "process", "processor", "product",
+    "products", "professional", "profile", "profiles", "program", "programdata", "programfiles",
+    "programs", "public", "reader", "register", "registration", "registry", "reinstall",
+    "release", "remote", "remove", "report", "reports", "resource", "resources", "restore",
+    "route", "router", "routers", "run", "runtime", "sample", "samples", "script", "scripts",
+    "searches", "secure", "secured", "security", "server", "servers", "service", "services",
+    "setting", "settings", "setup", "share", "shared", "shell", "skin", "skins", "soft",
+    "software", "sound", "sounds", "source", "sources", "standard", "storage", "store", "studio",
+    "style", "styles", "support", "system", "systems", "technologies", "technology", "temp",
+    "template", "templates", "the", "time", "tool", "toolbar", "toolbars", "tools", "trial",
+    "unin", "uninst", "uninstal", "uninstall", "uninstaller", "update", "updater", "updates",
+    "user", "users", "util", "utilities", "utility", "value", "values", "version", "versions",
+    "video", "videos", "win", "win32", "win64", "window", "windows", "winlogon", "wizard",
+    "wizards", "workspace", "x64", "x86",
 ];
 
 pub fn build_app_seeds(app: &InstalledApp) -> AppSeeds {
@@ -649,5 +671,5 @@ fn is_unsafe_seed_path(lower: &str) -> bool {
         format!("{sys_drive}\\programdata"),
         format!("{sys_drive}\\users"),
     ];
-    blocked.iter().any(|b| trimmed == b)
+    blocked.iter().any(|b| trimmed == b) || crate::scanner::is_protected_fs_path(Path::new(trimmed))
 }

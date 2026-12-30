@@ -296,6 +296,10 @@ pub fn execute_cleanup(
     }
 
     for (idx, item) in files.iter().filter(|f| f.selected).enumerate() {
+        if crate::scanner::is_protected_fs_path(&item.path) {
+            errors.push(format!("Skipped protected path: {}", item.path.display()));
+            continue;
+        }
         if !item.path.exists() {
             continue;
         }

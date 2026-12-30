@@ -854,7 +854,7 @@ fn is_generic_system_dir(path: &Path) -> bool {
         "c:\\program files (x86)",
         "c:\\programdata",
     ];
-    blocked.iter().any(|b| lower == *b)
+    blocked.iter().any(|b| lower == *b) || crate::scanner::is_protected_fs_path(path)
 }
 
 pub fn extract_guid(input: &str) -> Option<String> {

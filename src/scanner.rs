@@ -250,6 +250,7 @@ fn scan_registry(
         ("HKLM", "SOFTWARE", KEY_READ | KEY_WOW64_32KEY, 3, true),
         ("HKLM", "SYSTEM\\CurrentControlSet\\Services", KEY_READ | KEY_WOW64_64KEY, 1, false),
         ("HKLM", "SYSTEM\\CurrentControlSet\\Services\\Eventlog\\Application", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKLM", "SYSTEM\\CurrentControlSet\\Services\\Eventlog\\System", KEY_READ | KEY_WOW64_64KEY, 1, false),
         ("HKLM", "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\FirewallRules", KEY_READ | KEY_WOW64_64KEY, 1, false),
         ("HKLM", "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\StandardProfile\\AuthorizedApplications\\List", KEY_READ | KEY_WOW64_64KEY, 1, false),
         ("HKLM", "SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters\\FirewallPolicy\\DomainProfile\\AuthorizedApplications\\List", KEY_READ | KEY_WOW64_64KEY, 1, false),
@@ -330,6 +331,20 @@ fn scan_registry(
         ("HKLM", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\UFH\\SHC", KEY_READ | KEY_WOW64_64KEY, 1, false),
         ("HKCU", "SOFTWARE\\Microsoft\\DirectInput", KEY_READ | KEY_WOW64_64KEY, 1, false),
         ("HKLM", "SOFTWARE\\Microsoft\\RADAR\\HeapLeakDetection\\DiagnosedApplications", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKLM", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\InstallService\\State\\CategoryCache", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKLM", "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\Printers", KEY_READ | KEY_WOW64_32KEY, 1, true),
+        ("HKLM", "SOFTWARE\\Microsoft\\Internet Explorer\\Extensions", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKCU", "SOFTWARE\\Microsoft\\Internet Explorer\\Extensions", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKLM", "SOFTWARE\\Microsoft\\Internet Explorer\\Explorer Bars", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKCU", "SOFTWARE\\Microsoft\\Internet Explorer\\Explorer Bars", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKLM", "SOFTWARE\\Microsoft\\Internet Explorer\\Toolbar", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKCU", "SOFTWARE\\Microsoft\\Internet Explorer\\Toolbar", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKLM", "SOFTWARE\\Classes\\Record", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKCU", "SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\PackageRepository\\Packages", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKLM", "SOFTWARE\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\PackageRepository\\Packages", KEY_READ | KEY_WOW64_64KEY, 1, false),
+        ("HKCU", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\SettingSync", KEY_READ | KEY_WOW64_64KEY, 2, false),
+        ("HKLM", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Ext", KEY_READ | KEY_WOW64_64KEY, 2, false),
+        ("HKCU", "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Ext", KEY_READ | KEY_WOW64_64KEY, 2, false),
     ];
 
     let ((walk_results, hku_results), (com_results, (msi_results, task_results))) = rayon::join(
@@ -2947,8 +2962,16 @@ fn enumerate_fixed_drives(install_location: Option<&Path>) -> Vec<char> {
     drives
 }
 
-fn is_protected_fs_path(path: &Path) -> bool {
-    let lower = path.to_string_lossy().to_ascii_lowercase();
+pub(crate) fn is_protected_fs_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let lower_owned;
+    let lower: &str = if raw.contains('/') {
+        lower_owned = raw.to_ascii_lowercase().replace('/', "\\");
+        &lower_owned
+    } else {
+        lower_owned = raw.to_ascii_lowercase();
+        &lower_owned
+    };
     let trimmed = lower.trim_end_matches('\\');
     if trimmed.len() <= 3 {
         return true;
@@ -2983,9 +3006,38 @@ fn is_protected_fs_path(path: &Path) -> bool {
             || rest.starts_with("\\programdata\\microsoft\\crypto\\keys")
             || rest.starts_with("\\programdata\\microsoft\\crypto\\systemkeys")
             || rest.starts_with("\\programdata\\microsoft\\crypto\\pcpksp")
+            || rest.starts_with("\\programdata\\microsoft\\crypto\\dss")
+            || rest.starts_with("\\programdata\\microsoft\\crypto\\rsa")
         {
             return true;
         }
+    }
+    if let Some((_, after_users)) = trimmed.split_once("\\users\\") {
+        let mut parts = after_users.split('\\');
+        let user = parts.next().unwrap_or("");
+        if !user.is_empty() {
+            let rel = after_users[user.len()..].strip_prefix('\\').unwrap_or("");
+            if is_protected_user_rel_path(rel) {
+                return true;
+            }
+        }
+    }
+    let (prof_opt, env_dirs) = protected_env_paths();
+    if let Some(prof_trim) = prof_opt.as_deref() {
+        if trimmed == prof_trim {
+            return true;
+        }
+        if let Some(rel) = trimmed
+            .strip_prefix(prof_trim)
+            .and_then(|r| r.strip_prefix('\\'))
+        {
+            if is_protected_user_rel_path(rel) {
+                return true;
+            }
+        }
+    }
+    if env_dirs.iter().any(|d| d == trimmed) {
+        return true;
     }
     if trimmed.contains("\\$recycle.bin")
         || trimmed.contains("\\system volume information")
@@ -2996,6 +3048,96 @@ fn is_protected_fs_path(path: &Path) -> bool {
         return true;
     }
     false
+}
+
+fn protected_env_paths() -> &'static (Option<String>, Vec<String>) {
+    static ENV_PATHS: OnceLock<(Option<String>, Vec<String>)> = OnceLock::new();
+    ENV_PATHS.get_or_init(|| {
+        let norm = |var: &str| {
+            env::var(var)
+                .ok()
+                .map(|v| v.to_ascii_lowercase().replace('/', "\\").trim_end_matches('\\').to_string())
+        };
+        let profile = norm("USERPROFILE");
+        let dirs = [
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramData",
+            "PUBLIC",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "TEMP",
+            "TMP",
+        ]
+        .into_iter()
+        .filter_map(norm)
+        .collect();
+        (profile, dirs)
+    })
+}
+
+fn is_protected_user_rel_path(rel: &str) -> bool {
+    matches!(
+        rel,
+        "" | "downloads"
+            | "desktop"
+            | "documents"
+            | "my documents"
+            | "pictures"
+            | "music"
+            | "videos"
+            | "saved games"
+            | "favorites"
+            | "contacts"
+            | "links"
+            | "searches"
+            | "onedrive"
+            | "appdata"
+            | "appdata\\local"
+            | "appdata\\local\\programs"
+            | "appdata\\local\\packages"
+            | "appdata\\local\\temp"
+            | "appdata\\locallow"
+            | "appdata\\roaming"
+            | "appdata\\roaming\\microsoft"
+            | "appdata\\roaming\\microsoft\\windows"
+            | "appdata\\roaming\\microsoft\\windows\\start menu"
+            | "appdata\\roaming\\microsoft\\windows\\start menu\\programs"
+            | "appdata\\roaming\\microsoft\\windows\\start menu\\programs\\startup"
+            | "appdata\\roaming\\microsoft\\windows\\recent"
+            | "appdata\\roaming\\microsoft\\windows\\sendto"
+            | ".config"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_protected_fs_path;
+    use std::path::Path;
+
+    #[test]
+    fn protects_user_shell_folders_and_allows_app_subdirs() {
+        for p in [
+            r"C:\Users\Alice",
+            r"C:\Users\Alice\Downloads",
+            r"C:\Users\Alice\Downloads\",
+            r"C:\Users\Alice\Desktop",
+            r"C:\Users\Alice\Documents",
+            r"C:\Users\Alice\Pictures",
+            r"C:\Users\Alice\Music",
+            r"C:\Users\Alice\Videos",
+            r"C:\Users\Alice\AppData\Local",
+            r"C:\Users\Alice\AppData\Roaming",
+            r"C:\Users\Alice\AppData\Local\Programs",
+            r"D:\Users\Alice\Downloads",
+            r"C:\Users\Alice\OneDrive",
+        ] {
+            assert!(is_protected_fs_path(Path::new(p)), "expected protected: {p}");
+        }
+        assert!(!is_protected_fs_path(Path::new(r"C:\Users\Alice\Downloads\SomeApp")));
+        assert!(!is_protected_fs_path(Path::new(r"C:\Users\Alice\AppData\Local\SomeApp")));
+        assert!(!is_protected_fs_path(Path::new(r"C:\Program Files\SomeApp")));
+    }
 }
 
 fn collect_hop2_from_key(key: &RegKey, flags: u32, depth: usize, hop2: &mut Vec<String>) {
